@@ -1,29 +1,39 @@
 # PublishAid — AI-Driven Academic Publishing Platform
 
-**PublishAid** is an end-to-end academic publishing support platform designed to assist researchers with manuscript preparation, venue discovery, author guidelines extraction, document conversion, and pre-submission compliance checking.
+**PublishAid** is an end-to-end academic publishing support platform designed to assist researchers with manuscript workspace management, journal discovery, side-by-side venue comparison, AI-powered author guideline extraction, and pre-submission workflows.
 
 The project consists of:
 - **Frontend**: React 19 + TypeScript + Vite + Tailwind CSS (`frontend/`)
-- **Backend**: FastAPI + SQLAlchemy 2.0 + Alembic + PostgreSQL with pgvector (`backend/`)
+- **Backend**: FastAPI + SQLAlchemy 2.0 + Alembic + PostgreSQL with `pgvector` (`backend/`)
+- **AI / Retrieval**: Hybrid journal matching (`all-mpnet-base-v2` dense embeddings + Okapi BM25) and Google Gemini–powered author guideline extraction
 
 ---
 
 ## 🖥️ Implemented Screens & Features
 
-| Screen / Feature | Route | Description |
+### Full-Stack Features (Frontend + Backend + Database)
+
+| Feature / Screen | Route | Description |
 |---|---|---|
-| **Login** | `/login` | Live authentication with email & password, timing-safe error messaging, JWT session issuance, and password peek toggle. |
-| **Sign Up** | `/signup` | Researcher registration, client-side validation, live 4-criteria password strength gauge, terms agreement, and direct dashboard onboarding. |
-| **Dashboard** | `/dashboard` | Protected route. 4 live KPI metric cards, quick-action shortcuts, recent projects table with status pills, and recent activity feed. |
-| **Workspace Manager** | `/projects` | Protected route. Search and filter active research workspaces, switch active draft, or initialize new manuscript folders. |
-| **Journal Finder** | `/finder` | Protected route. Dual-pane layout: manuscript metadata / file dropzone on the left, ranked semantic recommendations on the right with match scores and quartile badges. |
-| **Journal Comparison** | `/compare` | Protected route. Side-by-side comparative matrix evaluating up to 4 journals across Aims & Scope, Subject, CiteScore, Quartile, IF, Open Access, Review Speed, and Acceptance Rate. |
-| **Guidelines & Templates** | `/guidelines` | Protected route. 3-step wizard: 1) Publisher & Smart Guidelines extraction, 2) Technical Specs & Typography fine-tuning, 3) Auto-generation of compilable LaTeX package (`.tex` + `.bib`). |
-| **Manuscript Transformation** | `/transformation` | Protected route. Reformat existing manuscripts (`.docx` / `.tex`) to target journal rules with side-by-side single-to-double column preview and changes checklist. |
-| **Document Converter** | `/converter` | Protected route. Bidirectional `Word ↔ LaTeX` converter with file drag-and-drop, preservation toggles, AST conversion progress, and ZIP download. |
-| **Paper Summarizer** | `/summarizer` | Protected route. Summarize manuscripts into structured academic sections: Overview, Key Findings, Methods, and Limitations with Copy and Download actions. |
-| **Compliance Checker** | `/compliance` | Protected route. Pre-submission audit against journal rules: Pass/Fail verdict, interactive checklist with actionable fixes, and Export PDF Report. |
-| **Settings** | `/settings` | Protected route. Researcher profile configuration and ephemeral storage privacy policies. |
+| **Login** | `/login` | Live authentication with email & password, Argon2 hashing, timing-safe error messaging, JWT session issuance, and password peek toggle. |
+| **Sign Up** | `/signup` | Researcher registration with client-side validation, 4-criteria password strength gauge, terms agreement, and direct dashboard onboarding. |
+| **Dashboard** | `/dashboard` | Protected route. Live workspace KPI cards, quick-action shortcuts, recent manuscript projects table with status pills, and real-time activity feed (`/activity/recent`). |
+| **Workspace Manager** | `/projects` | Protected route. Create, search, filter, and switch between research manuscript workspaces (title, field, abstract, keywords, status). |
+| **Workspace Overview** | `/projects/:id` | Protected route. Per-project hub for uploading manuscripts (with ephemeral TTL cleanup), managing target & shortlisted journals, attaching guideline rule sets, and reviewing project activity. |
+| **Browse Journal Catalog** | `/browse` | Protected route. Search, filter (subject category, quartile Q1–Q4, publisher, open access), and sort academic journals with in-place shortlisting into the active project. |
+| **Hybrid AI Journal Finder** | `/finder` | Protected route. Matches manuscript title, abstract, and keywords against the journal catalog using **hybrid retrieval** (dense semantic cosine similarity via `all-mpnet-base-v2` + Okapi BM25 lexical scoring), returning calibrated 0–100% match scores and one-click shortlisting. |
+| **Journal Comparison** | `/compare` | Protected route. Backend-powered side-by-side comparison matrix evaluating shortlisted journals across Aims & Scope, Subject, CiteScore, Impact Factor, Quartile, Open Access, Review Speed, Acceptance Rate, and resolved formatting guidelines. |
+| **AI Guidelines & Rule Sets** | `/guidelines` | Protected route. Asynchronous Gemini-powered pipeline that fetches and cleans publisher author-guideline pages, extracts structured formatting & submission rules with grounding/confidence checks, and supports human review, versioned rule sets, activation, and journal/project attachment. |
+
+### Frontend UI Prototypes (Backend Integration Pending)
+
+| Screen | Route | Description |
+|---|---|---|
+| **Manuscript Transformation** | `/transformation` | UI workflow for reformatting manuscripts (`.docx` / `.tex`) to target journal layouts with side-by-side preview and changes checklist. |
+| **Document Converter** | `/converter` | UI for bidirectional `Word ↔ LaTeX` conversion with drag-and-drop, preservation toggles, and export options. |
+| **Paper Summarizer** | `/summarizer` | UI for generating structured academic summaries (Overview, Key Findings, Methods, Limitations) with Copy and Download actions. |
+| **Compliance Checker** | `/compliance` | UI for pre-submission rule auditing with Pass/Fail checklist, actionable fixes, and PDF report export. |
+| **Settings** | `/settings` | UI for researcher profile configuration and ephemeral storage privacy preferences. |
 
 ---
 
@@ -39,7 +49,7 @@ From the `backend/` directory, create your `.env` file from the template:
 ```bash
 cp .env.example .env
 ```
-Ensure your database URL and settings are configured:
+Core required variables:
 ```ini
 POSTGRES_USER=publishaid
 POSTGRES_PASSWORD=publishaid_dev
@@ -49,6 +59,24 @@ TEST_DATABASE_URL=postgresql+psycopg://publishaid:publishaid_dev@localhost:5433/
 SECRET_KEY=publishaid_dev_secret_key_super_secure_random_key_12345
 ACCESS_TOKEN_EXPIRE_MINUTES=60
 CORS_ORIGINS=["http://localhost:3000","http://localhost:5173"]
+```
+Optional AI, retrieval, and workspace storage settings (defaults shown):
+```ini
+# Guideline Extraction (Google Gemini)
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-flash-lite-latest
+
+# Hybrid Journal Matching
+EMBEDDING_MODEL=sentence-transformers/all-mpnet-base-v2
+EMBEDDING_DEVICE=cpu
+HYBRID_COSINE_WEIGHT=0.7
+HYBRID_BM25_WEIGHT=0.3
+
+# Ephemeral Manuscript Storage
+STORAGE_ROOT=./storage/workspaces
+MAX_UPLOAD_MB=20
+WORKSPACE_FILE_TTL_MINUTES=120
+CLEANUP_INTERVAL_MINUTES=10
 ```
 
 ### 3. Start Database (Docker)
@@ -62,18 +90,23 @@ Starts PostgreSQL 16 with `pgvector` mapped to host port `5433`.
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install -r requirements-embeddings.txt
 ```
+> `requirements-embeddings.txt` installs the local sentence-transformers stack required for journal embedding generation and live hybrid journal matching.
 
 ### 5. Run Database Migrations
-Apply Alembic migrations to create tables and drop legacy role structures:
+Apply Alembic migrations:
 ```powershell
 alembic upgrade head
 ```
 
-### 6. Seed Development Data
-Seed a demo researcher account (`researcher@publishaid.test` / `ResearcherPassword123!`), sample project, and sample guideline rules:
+### 6. Seed Data & Generate Embeddings
+Seed the demo researcher account (`researcher@publishaid.test` / `ResearcherPassword123!`), journal catalog, vector embeddings, and system guideline rules:
 ```powershell
 python scripts/seed_dev_data.py
+python scripts/seed_journals.py
+python scripts/embed_journals.py
+python scripts/seed_guideline_rules.py
 ```
 
 ### 7. Run Test Suite
@@ -122,10 +155,9 @@ Typechecks via `tsc` and builds optimized static assets into `frontend/dist/`.
 
 ---
 
-## 🔐 Authentication & Security Model
+## 🔐 Security & Privacy Model
 
 - **Single Role Model**: All users are Researchers; no administrative or guest access modes.
 - **Password Security**: Argon2 password hashing (`pwdlib[argon2]`) with timing-attack mitigation on non-existent accounts during login.
-- **Tokens**: Signed JWT bearer tokens with expiration (`ACCESS_TOKEN_EXPIRE_MINUTES`).
-- **Session Restoration**: Frontend checks stored token on load via `/auth/me` to seamlessly resume sessions without login flashes.
-- **Route Guarding**: Unauthenticated visits to dashboard and workflow tools automatically redirect to `/login`.
+- **Tokens & Session Restoration**: Signed JWT bearer tokens with expiration (`ACCESS_TOKEN_EXPIRE_MINUTES`). The frontend validates stored tokens via `/auth/me` on load and redirects unauthenticated visits on protected routes to `/login`.
+- **Ephemeral Manuscript Storage**: Uploaded manuscripts are stored temporarily and automatically purged by a background cleanup runner once `WORKSPACE_FILE_TTL_MINUTES` expires.
