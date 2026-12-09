@@ -92,6 +92,84 @@ export interface ApiError extends Error {
   missingIds?: string[];
 }
 
+const VALIDATION_FIELD_LABELS: Record<string, string> = {
+  'general.maxWords': 'Word Count Max',
+  'general.minWords': 'Minimum Word Count',
+  'general.maxAbstractWords': 'Abstract Limit (words)',
+  'general.maxTitleChars': 'Max Title Length (chars)',
+  'general.keywords.min': 'Min Keywords Count',
+  'general.keywords.max': 'Max Keywords Count',
+  'general.keywordSeparator': 'Keyword Separator',
+  'layout.maxPages': 'Max Page Count',
+  'layout.columns': 'Column Layout',
+  'layout.lineSpacing': 'Line Spacing',
+  'layout.fontSizePt': 'Body Font Size (pt)',
+  'layout.fontSizeTitlePt': 'Title Font Size (pt)',
+  'layout.fontSizeFigureCaptionPt': 'Figure Caption Size (pt)',
+  'layout.fontSizeTableCaptionPt': 'Table Caption Size (pt)',
+  'layout.marginsCm.top': 'Top Margin (cm)',
+  'layout.marginsCm.bottom': 'Bottom Margin (cm)',
+  'layout.marginsCm.left': 'Left Margin (cm)',
+  'layout.marginsCm.right': 'Right Margin (cm)',
+  'citation.maxReferences': 'Max References Limit',
+  'figures.minDpi': 'Minimum DPI / Resolution',
+  'figures.maxFigures': 'Max Figures',
+  'figures.maxTables': 'Max Tables',
+  'submission.highlightCount': 'Highlight Bullet Count',
+  'submission.highlightLengthChars': 'Highlight Max Length (chars)',
+  'submission.templateUrl': 'Template URL',
+  'submission.reviewType': 'Peer Review Anonymity',
+  'submission.fileFormats': 'Accepted File Formats',
+};
+
+function formatFieldLabelFromLoc(loc: unknown): string {
+  if (!Array.isArray(loc) || loc.length === 0) return '';
+  const parts = loc.map((p) => String(p));
+  while (parts.length > 0 && ['body', 'query', 'path', 'rules'].includes(parts[0])) {
+    parts.shift();
+  }
+  if (parts.length === 0) return '';
+  const dotted = parts.join('.');
+  if (VALIDATION_FIELD_LABELS[dotted]) {
+    return VALIDATION_FIELD_LABELS[dotted];
+  }
+  const readable = parts
+    .filter((p) => !/^\d+$/.test(p))
+    .map((p) =>
+      p
+        .replace(/_/g, ' ')
+        .replace(/([a-z])([A-Z])/g, '$1 $2')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+    )
+    .join(' › ');
+  return readable;
+}
+
+function formatValidationItem(err: any): string {
+  if (!err || typeof err !== 'object') return String(err ?? 'Invalid value');
+  let msg = String(err.msg || JSON.stringify(err));
+  msg = msg.replace(/^Value error,\s*/i, '');
+  msg = msg
+    .replace(/^Input should be greater than or equal to\s+/i, 'must be at least ')
+    .replace(/^Input should be less than or equal to\s+/i, 'must be at most ')
+    .replace(/^Input should be greater than\s+/i, 'must be greater than ')
+    .replace(/^Input should be less than\s+/i, 'must be less than ');
+
+  if (/non-integer float|valid integer/i.test(msg)) {
+    msg = 'must be a whole number (no decimals)';
+  }
+
+  let inputNote = '';
+  if (typeof err.input === 'number' && Number.isFinite(err.input)) {
+    inputNote = ` (entered: ${err.input})`;
+  } else if (typeof err.input === 'string' && err.input.trim().length > 0 && err.input.length <= 30) {
+    inputNote = ` (entered: ${err.input.trim()})`;
+  }
+
+  const label = formatFieldLabelFromLoc(err.loc);
+  return label ? `${label}: ${msg}${inputNote}` : `${msg}${inputNote}`;
+}
+
 async function parseErrorData(res: Response): Promise<{ message: string; missingIds?: string[] }> {
   try {
     const data = await res.json();
@@ -100,9 +178,19 @@ async function parseErrorData(res: Response): Promise<{ message: string; missing
       if (typeof data.detail === 'string') {
         message = data.detail;
       } else if (Array.isArray(data.detail) && data.detail.length > 0) {
-        message = data.detail.map((err: any) => err.msg || JSON.stringify(err)).join(', ');
-      } else {
-        message = JSON.stringify(data.detail);
+        message = data.detail.map(formatValidationItem).join('; ');
+      } else if (typeof data.detail === 'object') {
+        if (typeof data.detail.message === 'string' && data.detail.message.trim()) {
+          message = data.detail.message.trim();
+          if (Array.isArray(data.detail.unreviewedFields) && data.detail.unreviewedFields.length > 0) {
+            const labels = data.detail.unreviewedFields.map(
+              (f: any) => VALIDATION_FIELD_LABELS[String(f)] || String(f)
+            );
+            message += ` (${labels.join(', ')})`;
+          }
+        } else {
+          message = JSON.stringify(data.detail);
+        }
       }
     }
     const missingIds = Array.isArray(data?.missingIds)

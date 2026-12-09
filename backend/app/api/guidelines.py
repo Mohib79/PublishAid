@@ -6,10 +6,12 @@ Reference: Guideline Extraction Plan Section 6.1, 10.12, 10.13, 10.14.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import copy
 import hashlib
 from typing import Any, Literal
 from urllib.parse import urlparse
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
+from pydantic import ValidationError
 from sqlalchemy import select, func, desc, or_, update
 from sqlalchemy.orm import Session
 
@@ -50,11 +52,73 @@ from app.services.guidelines.runner import (
     run_extraction_job,
     QuotaError,
 )
-from app.services.guidelines.schema import get_schema_metadata
+from app.services.guidelines.extractor import _validate_and_prune_rules
+from app.services.guidelines.schema import GuidelineRuleSchema, get_schema_metadata
 
 router = APIRouter(prefix="/guidelines", tags=["guidelines"])
 journals_guidelines_router = APIRouter(prefix="/journals", tags=["guidelines"])
 projects_guidelines_router = APIRouter(prefix="/projects", tags=["guidelines"])
+
+
+def _sanitize_job_draft(draft: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalizes and prunes stored draft rules on read so legacy drafts stay valid."""
+    if not isinstance(draft, dict) or not isinstance(draft.get("rules"), dict):
+        return draft
+    draft_copy = dict(draft)
+    draft_copy["rules"] = _validate_and_prune_rules(draft["rules"], [])
+    return draft_copy
+
+
+def _strip_extra_rule_fields(raw_rules: Any) -> Any:
+    """
+    Removes only unknown/extra keys (extra_forbidden) and orphaned defaultArticleType
+    from extraction confirmation payloads, while preserving value/range errors so
+    invalid inputs like negative maxWords still return 422.
+    """
+    if not isinstance(raw_rules, dict):
+        return raw_rules
+    if not raw_rules:
+        return raw_rules
+
+    working = copy.deepcopy(raw_rules)
+    for _ in range(5):
+        ats = working.get("articleTypes")
+        if not ats or not isinstance(ats, list):
+            working.pop("defaultArticleType", None)
+        elif "defaultArticleType" in working:
+            def_at = working.get("defaultArticleType")
+            valid_names = {
+                at.get("name").strip().lower()
+                for at in ats
+                if isinstance(at, dict) and isinstance(at.get("name"), str)
+            }
+            if not isinstance(def_at, str) or def_at.strip().lower() not in valid_names:
+                working.pop("defaultArticleType", None)
+        try:
+            GuidelineRuleSchema.model_validate(working)
+            return working
+        except ValidationError as ve:
+            removed_any = False
+            for err in ve.errors():
+                if err.get("type") != "extra_forbidden":
+                    continue
+                loc = list(err.get("loc", ()))
+                if not loc or not isinstance(loc[-1], str):
+                    continue
+                parent: Any = working
+                try:
+                    for p in loc[:-1]:
+                        parent = parent[p]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                if isinstance(parent, dict) and loc[-1] in parent:
+                    parent.pop(loc[-1])
+                    removed_any = True
+            for k in [k for k, v in working.items() if isinstance(v, dict) and not v]:
+                working.pop(k)
+            if not removed_any:
+                break
+    return working
 
 
 def build_job_response(job: GuidelineExtraction) -> ExtractionJobOut:
@@ -97,7 +161,7 @@ def build_job_response(job: GuidelineExtraction) -> ExtractionJobOut:
         project_id=str(job.project_id) if job.project_id else None,
         source=source_meta,
         warnings=warning_models,
-        draft=job.draft,
+        draft=_sanitize_job_draft(job.draft),
         error=error_model,
         created_at=job.created_at,
         completed_at=job.completed_at,
@@ -460,7 +524,8 @@ def confirm_extraction(
 
     # 3. Validate rules payload
     try:
-        validated_rules = validate_rules_payload(data.rules)
+        cleaned_input_rules = _strip_extra_rule_fields(data.rules)
+        validated_rules = validate_rules_payload(cleaned_input_rules)
     except RuleValidationError as rve:
         if rve.code == "NO_RULES":
             raise HTTPException(status_code=422, detail={"code": "NO_RULES", "message": rve.message})

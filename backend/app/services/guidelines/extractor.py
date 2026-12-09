@@ -212,6 +212,140 @@ def validate_and_normalize_finding_value(path: str, raw_value: Any) -> Any:
     return raw_value
 
 
+def _validate_and_prune_rules(
+    rules_dict: dict[str, Any], warnings: list[dict[str, str]], max_passes: int = 10
+) -> dict[str, Any]:
+    """
+    Validates rules against GuidelineRuleSchema. For any field or list element
+    that still fails (e.g. an unrecognised enum value), removes just that bad item,
+    records a SCHEMA_FIELD_DROPPED warning, and retries. Guarantees the returned
+    draft passes the same validation the save/confirm endpoints apply.
+    """
+    from pydantic import ValidationError
+
+    working = copy.deepcopy(rules_dict)
+    for _ in range(max_passes):
+        try:
+            return GuidelineRuleSchema.model_validate(working).model_dump(exclude_none=True)
+        except ValidationError as ve:
+            removed_any = False
+            list_deletions: list[tuple[list[Any], int, str, str]] = []
+            list_parents: list[tuple[dict[str, Any], str]] = []
+
+            for err in ve.errors():
+                loc = list(err.get("loc", ()))
+                msg = err.get("msg", "")
+
+                # Model-level validators have no field location (loc == ())
+                if not loc:
+                    if "defaultArticleType" in msg and "defaultArticleType" in working:
+                        bad_val = working.pop("defaultArticleType")
+                        removed_any = True
+                        warnings.append({
+                            "code": "SCHEMA_FIELD_DROPPED",
+                            "message": f"Dropped 'defaultArticleType' (value {bad_val!r}): {msg}",
+                            "path": "defaultArticleType",
+                        })
+                    elif "articleTypes" in msg and isinstance(working.get("articleTypes"), list):
+                        seen_names: set[str] = set()
+                        deduped_ats: list[Any] = []
+                        for at in working["articleTypes"]:
+                            if isinstance(at, dict) and isinstance(at.get("name"), str):
+                                low = at["name"].strip().lower()
+                                if low and low not in seen_names:
+                                    seen_names.add(low)
+                                    deduped_ats.append(at)
+                        if len(deduped_ats) < len(working["articleTypes"]):
+                            working["articleTypes"] = deduped_ats
+                            removed_any = True
+                        else:
+                            working.pop("articleTypes", None)
+                            working.pop("defaultArticleType", None)
+                            removed_any = True
+                        warnings.append({
+                            "code": "SCHEMA_FIELD_DROPPED",
+                            "message": f"Adjusted 'articleTypes': {msg}",
+                            "path": "articleTypes",
+                        })
+                    continue
+
+                # If the deepest segment is a list index, prune that single list element
+                if isinstance(loc[-1], int) and len(loc) >= 2:
+                    parent_list: Any = working
+                    try:
+                        for p in loc[:-1]:
+                            parent_list = parent_list[p]
+                    except (KeyError, IndexError, TypeError):
+                        parent_list = None
+                    idx = loc[-1]
+                    if isinstance(parent_list, list) and 0 <= idx < len(parent_list):
+                        dotted = ".".join(str(p) for p in loc)
+                        list_deletions.append((parent_list, idx, dotted, msg))
+                        if isinstance(loc[-2], str):
+                            container: Any = working
+                            try:
+                                for p in loc[:-2]:
+                                    container = container[p]
+                                if isinstance(container, dict):
+                                    list_parents.append((container, loc[-2]))
+                            except (KeyError, IndexError, TypeError):
+                                pass
+                        continue
+
+                # Otherwise find the deepest string key in the location path and delete it
+                key_idx = max((i for i, p in enumerate(loc) if isinstance(p, str)), default=None)
+                if key_idx is None:
+                    continue
+                parent: Any = working
+                try:
+                    for p in loc[:key_idx]:
+                        parent = parent[p]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                key = loc[key_idx]
+                if isinstance(parent, dict) and key in parent:
+                    bad_val = parent.pop(key)
+                    removed_any = True
+                    dotted = ".".join(str(p) for p in loc[: key_idx + 1])
+                    warnings.append({
+                        "code": "SCHEMA_FIELD_DROPPED",
+                        "message": f"Dropped '{dotted}' (value {bad_val!r}): {msg}",
+                        "path": dotted,
+                    })
+
+            # Apply list element deletions in descending index order so indices stay valid
+            if list_deletions:
+                seen_list_pos: set[tuple[int, int]] = set()
+                for plist, idx, dotted, msg in sorted(list_deletions, key=lambda x: x[1], reverse=True):
+                    marker = (id(plist), idx)
+                    if marker in seen_list_pos:
+                        continue
+                    seen_list_pos.add(marker)
+                    if 0 <= idx < len(plist):
+                        bad_val = plist.pop(idx)
+                        removed_any = True
+                        warnings.append({
+                            "code": "SCHEMA_FIELD_DROPPED",
+                            "message": f"Dropped '{dotted}' (value {bad_val!r}): {msg}",
+                            "path": dotted,
+                        })
+                for container, lkey in list_parents:
+                    if isinstance(container.get(lkey), list) and len(container[lkey]) == 0:
+                        container.pop(lkey, None)
+
+            # Remove sections left empty after pruning
+            for k in [k for k, v in working.items() if isinstance(v, dict) and not v]:
+                working.pop(k)
+            if not removed_any:
+                break
+
+    warnings.append({
+        "code": "SCHEMA_VALIDATION_ERROR",
+        "message": "Rule set could not be fully validated; some fields may need manual correction.",
+    })
+    return working
+
+
 async def extract_chunk_findings_with_retry(
     chunk: TextChunk, client: BaseLLMClient, max_repairs: int = 1
 ) -> list[Finding]:
@@ -426,12 +560,12 @@ async def orchestrate_extraction(
             "edited": False,
         }
 
-        # If scoped to an article type
-        if finding.articleType:
+        # If scoped to an article type (only for fields ArticleTypeSpec supports)
+        prop_name = path.split(".")[-1]
+        if finding.articleType and prop_name in ARTICLE_TYPE_SCOPED_PATHS:
             at_name = finding.articleType
             if at_name not in article_types_dict:
                 article_types_dict[at_name] = {"name": at_name}
-            prop_name = path.split(".")[-1]
             article_types_dict[at_name][prop_name] = finding.value
         else:
             # Global rule path like "general.maxWords" or "citation.style"
@@ -485,16 +619,9 @@ async def orchestrate_extraction(
             "path": "general.maxAbstractWords",
         })
 
-    # Validate final schema (strict validation)
-    try:
-        validated_schema = GuidelineRuleSchema.model_validate(rules_dict)
-        final_rules = validated_schema.model_dump(exclude_none=True)
-    except Exception as e:
-        warnings.append({
-            "code": "SCHEMA_VALIDATION_ERROR",
-            "message": f"Rule set schema validation error: {e}",
-        })
-        final_rules = rules_dict
+    # Validate final schema (strict validation). If some fields still violate the
+    # schema, drop only those fields (with a warning) so the draft stays saveable.
+    final_rules = _validate_and_prune_rules(rules_dict, warnings)
 
     draft = {
         "schemaVersion": 1,
@@ -605,11 +732,7 @@ def apply_publisher_defaults(
             changed = True
 
     if changed:
-        try:
-            validated = GuidelineRuleSchema.model_validate(rules)
-            draft["rules"] = validated.model_dump(exclude_none=True)
-        except Exception:
-            draft["rules"] = rules
+        draft["rules"] = _validate_and_prune_rules(rules, [])
         draft["fields"] = fields
 
     return draft

@@ -95,16 +95,85 @@ CITATION_STYLE_ALIASES: dict[str, str] = {
 
 LAYOUT_COLUMN_ALIASES: dict[str, str] = {
     "single": "single",
-    "one column": "single",
+    "1": "single",
+    "one": "single",
+    "1-column": "single",
+    "1-columns": "single",
+    "one-column": "single",
+    "one-columns": "single",
+    "single-column": "single",
+    "single-columns": "single",
+    "1 col": "single",
+    "one col": "single",
+    "single col": "single",
     "1-col": "single",
     "1 column": "single",
+    "one column": "single",
+    "single column": "single",
     "double": "double",
+    "2": "double",
+    "two": "double",
+    "2-column": "double",
+    "2-columns": "double",
     "two-column": "double",
-    "two column": "double",
-    "double column": "double",
+    "two-columns": "double",
+    "double-column": "double",
+    "double-columns": "double",
+    "2 col": "double",
+    "2 cols": "double",
+    "two col": "double",
+    "two cols": "double",
+    "double col": "double",
+    "double cols": "double",
     "2-col": "double",
     "2 column": "double",
+    "2 columns": "double",
+    "two column": "double",
+    "two columns": "double",
+    "double column": "double",
+    "double columns": "double",
     "either": "either",
+    "both": "either",
+    "any": "either",
+    "single or double": "either",
+    "double or single": "either",
+    "1 or 2": "either",
+    "one or two": "either",
+}
+
+SUBMISSION_FILE_FORMAT_ALIASES: dict[str, str] = {
+    "latex": "tex",
+    "tex": "tex",
+    ".tex": "tex",
+    "latex source": "tex",
+    "docx": "docx",
+    ".docx": "docx",
+    "doc": "docx",
+    "word": "docx",
+    "ms word": "docx",
+    "microsoft word": "docx",
+    "pdf": "pdf",
+    ".pdf": "pdf",
+    "rtf": "rtf",
+    "txt": "txt",
+    "plain text": "txt",
+    "text": "txt",
+}
+
+REVIEW_TYPE_ALIASES: dict[str, str] = {
+    "single_blind": "single_blind",
+    "single blind": "single_blind",
+    "single-blind": "single_blind",
+    "single-anonymous": "single_blind",
+    "single anonymous": "single_blind",
+    "double_blind": "double_blind",
+    "double blind": "double_blind",
+    "double-blind": "double_blind",
+    "double-anonymous": "double_blind",
+    "double anonymous": "double_blind",
+    "open": "open",
+    "open review": "open",
+    "open peer review": "open",
 }
 
 # HTML tag stripper regex
@@ -256,6 +325,26 @@ class GeneralRules(StrictBase):
     maxTitleChars: int | None = Field(default=None, ge=10, le=500)
     requiredSections: list[str] | None = Field(default=None, max_length=30)
     requiredStatements: list[RequiredStatementsEnum] | None = None
+
+    @field_validator("abstractStructure", mode="before")
+    @classmethod
+    def _normalize_abstract_structure(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return str(v)
+        s = (clean_string(str(v)) or "").lower()
+        if not s:
+            return None
+        if s in ("structured", "unstructured"):
+            return s
+        if re.search(r"\b(unstructured|non[-\s]?structured|not\s+structured)\b", s):
+            return "unstructured"
+        if re.search(r"\bstructured\b", s):
+            return "structured"
+        if "single paragraph" in s or "without headings" in s:
+            return "unstructured"
+        return s
 
     @field_validator("keywordSeparator", mode="before")
     @classmethod
@@ -463,11 +552,49 @@ class LayoutRules(StrictBase):
     def _map_columns(cls, v: Any) -> str | None:
         if v is None:
             return None
+        if isinstance(v, bool):
+            return str(v)
         s = clean_string(str(v)) or ""
+        if not s:
+            return None
         s_lower = s.lower()
         if s_lower in LAYOUT_COLUMN_ALIASES:
             return LAYOUT_COLUMN_ALIASES[s_lower]
+        # Normalize hyphens/underscores and strip descriptive words like "layout", "format", etc.
+        norm_s = re.sub(r"[-_]+", " ", s_lower)
+        norm_s = re.sub(r"\b(layout|format|style|manuscript|page|pages)\b", "", norm_s)
+        norm_s = re.sub(r"\s+", " ", norm_s).strip()
+        if norm_s in LAYOUT_COLUMN_ALIASES:
+            return LAYOUT_COLUMN_ALIASES[norm_s]
+        if not re.search(r"\b(triple|three|3|quad|4)\b", s_lower):
+            has_col_word = bool(re.search(r"\b(col|cols|column|columns)\b", norm_s))
+            has_single_token = bool(re.search(r"\b(single|one|1)\b", norm_s))
+            has_double_token = bool(re.search(r"\b(double|two|2)\b", norm_s))
+            if has_col_word and has_single_token and has_double_token:
+                return "either"
+            if re.search(r"\b(double|two|2)\s*(col|cols|column|columns)\b", norm_s):
+                return "double"
+            if re.search(r"\b(single|one|1)\s*(col|cols|column|columns)\b", norm_s):
+                return "single"
         return s
+
+    @field_validator("pageSize", mode="before")
+    @classmethod
+    def _normalize_page_size(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return str(v)
+        s = (clean_string(str(v)) or "").lower()
+        if not s:
+            return None
+        if s == "a4":
+            return "A4"
+        if s in ("letter", "us letter", "us-letter"):
+            return "Letter"
+        if s in ("either", "both", "a4 or letter", "letter or a4", "a4/letter", "letter/a4"):
+            return "either"
+        return clean_string(str(v))
 
     @field_validator("maxPages", mode="before")
     @classmethod
@@ -556,17 +683,29 @@ class SubmissionRules(StrictBase):
             raise ValueError("templateUrl must be a valid https URL")
         return s
 
+    @field_validator("reviewType", mode="before")
+    @classmethod
+    def _map_review_type(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        s = (clean_string(str(v)) or "").lower()
+        s = re.sub(r"\s*(peer[\s-]*)?review(ed)?$", "", s).strip() or s
+        return REVIEW_TYPE_ALIASES.get(s, s)
+
     @field_validator("fileFormats", mode="before")
     @classmethod
     def _dedup_formats(cls, v: Any) -> list[str] | None:
         if v is None:
             return None
+        if isinstance(v, str):
+            v = [v]
         if not isinstance(v, list):
             raise ValueError("fileFormats must be a list")
         seen = set()
         out = []
         for item in v:
             c = str(item).lower().strip()
+            c = SUBMISSION_FILE_FORMAT_ALIASES.get(c, c)
             if c not in seen:
                 seen.add(c)
                 out.append(c)

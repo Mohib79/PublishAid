@@ -267,8 +267,15 @@ async def run_extraction_job(extraction_id: int, session_factory) -> None:
         
         cached_job = find_cached_extraction(db, job.user_id, text_hash, getattr(client, "model_name", "fake"))
         if cached_job and cached_job.draft:
-            job.draft = cached_job.draft
-            job.warnings = cached_job.warnings
+            # Re-validate cached drafts so drafts produced by older code stay saveable
+            from app.services.guidelines.extractor import _validate_and_prune_rules
+            cached_draft = dict(cached_job.draft)
+            cached_warnings = list(cached_job.warnings or [])
+            cached_draft["rules"] = _validate_and_prune_rules(
+                cached_draft.get("rules") or {"schemaVersion": 1}, cached_warnings
+            )
+            job.draft = cached_draft
+            job.warnings = cached_warnings
             job.cached = True
             job.status = "completed"
             job.step = "done"
