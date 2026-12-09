@@ -82,6 +82,7 @@ All schema changes must go through Alembic migrations. Never modify tables manua
 ## 3. Schema Overview
 
 The database contains 9 relational tables:
+The database contains 11 relational tables:
 
 | Table Name | Primary Key | Description |
 |---|---|---|
@@ -94,10 +95,23 @@ The database contains 9 relational tables:
 | `conversion_jobs` | `job_id` | Format conversion and transformation tracking. |
 | `compliance_reports` | `report_id` | Automated guideline compliance audits for manuscripts. |
 | `compliance_issues` | `issue_id` | Individual issues detected during compliance checks. |
+| `users` | `user_id` | Researcher user accounts with case-insensitive unique email index and Argon2 password hash. |
+| `projects` | `project_id` | Research projects / manuscripts owned by a user, optionally linked to an active `guideline_rule_id`. |
+| `journals` | `journal_id` | Curated 50-journal catalog normalized across 5 canonical publishers (`Elsevier`, `Springer`, `ACM`, `Wiley`, `IEEE`), with `vector(768)` embedding and HNSW cosine index. |
+| `project_journals` | `project_journal_id` | Association between projects and matched/shortlisted journals, with similarity scores, `is_shortlisted`, and `is_selected` flags. |
+| `guideline_rules` | `rule_id` | Versioned publisher/custom submission rule sets (`rules` JSONB) and per-field grounding/source `provenance` JSONB. |
+| `guideline_extractions` | `extraction_id` | Asynchronous URL/text guideline extraction jobs storing pipeline step, warnings, extracted `draft` JSONB, token usage, and confirmed rule reference. |
+| `templates` | `template_id` | LaTeX / Word manuscript templates linked to journals and guideline rule sets. |
+| `conversion_jobs` | `job_id` | Format conversion (`docx` ↔ `tex`) and target-journal manuscript transformation tracking. |
+| `compliance_reports` | `report_id` | Automated guideline compliance audits for manuscripts with pass/fail check counts. |
+| `compliance_issues` | `issue_id` | Individual rule violations and suggested fixes belonging to a compliance report. |
+| `activity_logs` | `log_id` | User and project activity audit trail (`event_type`, `project_title` snapshot, and `details` JSONB). |
 
 ### Cascade & Deletion Rules
 * **User deleted:** Cascades delete to projects, jobs, reports, issues, and shortlisted journals.
 * **Journal deleted:** Deletion is blocked (`RESTRICT`) if matched in `project_journals`. Referenced rows in `conversion_jobs`, `compliance_reports`, and `guideline_rules` set their foreign key to `NULL`. Referenced `templates` cascade delete.
+* **User deleted:** Cascades delete to projects, custom guideline rules, guideline extractions, activity logs, jobs, reports, issues, and shortlisted journals.
+* **Journal deleted:** Deletion is blocked (`RESTRICT`) if matched in `project_journals`. Referenced rows in `conversion_jobs`, `compliance_reports`, `guideline_extractions`, and `guideline_rules` set their foreign key to `NULL`. Referenced `templates` cascade delete.
 
 ---
 
@@ -115,12 +129,15 @@ The following refinements resolve inconsistencies found in the FYP report data d
 | **D6** | Status and role fields were unconstrained strings | Constrained with `sa.Enum(..., native_enum=False, create_constraint=True)` | Generates clean SQL CHECK constraints to prevent invalid states. |
 | **D7** | No uniqueness on `ProjectJournal` | Added `UNIQUE (project_id, journal_id)` and partial unique index `(project_id) WHERE is_selected = true` | Prevents duplicate journal bookmarks; ensures at most 1 selected journal per project. |
 | **D8** | Activity / audit logs not in 9-table schema | Added `activity_logs` table (`user_id`, `project_id`, `project_title`, `event_type`, `details JSONB`) | Section 5.1.1 promises audit logging for workspace management, manuscript operations, and dashboard history. |
+| **D9** | Async extraction jobs not persisted separately | Added `guideline_extractions` table (`source_type`, `status`, `step`, `draft JSONB`, `warnings JSONB`, `confirmed_rule_id`) | Tracks live URL/text extraction lifecycle, caching, quotas, and human-in-the-loop draft review before saving a `GuidelineRule`. |
 
 ---
 
 ## 5. Shape of the Guideline `rules` JSONB Object
+## 5. Shape of the Guideline `rules` & `provenance` JSONB Objects
 
 Formatting and guideline specifications are stored in `guideline_rules.rules`:
+Formatting and submission requirements are validated against `GuidelineRuleSchema` (`app/services/guidelines/schema.py`, Schema v1) and stored in `guideline_rules.rules`:
 
 ```json
 {
@@ -142,16 +159,87 @@ Formatting and guideline specifications are stored in `guideline_rules.rules`:
   "font": {
     "family": "Times New Roman",
     "size_pt": 10
+  "schemaVersion": 1,
+  "general": {
+    "maxWords": 8000,
+    "minWords": 3000,
+    "wordLimitExcludes": ["references", "figureCaptions", "appendices"],
+    "maxAbstractWords": 250,
+    "abstractStructure": "unstructured",
+    "keywords": { "min": 3, "max": 5 },
+    "keywordSeparator": "comma",
+    "maxTitleChars": 150,
+    "requiredSections": ["Abstract", "Introduction", "Methods", "Results", "Conclusion", "References"],
+    "requiredStatements": ["conflictOfInterest", "dataAvailability", "funding", "generativeAI"]
   },
   "margins_cm": {
     "top": 2.5,
     "bottom": 2.5,
     "left": 2.0,
     "right": 2.0
+  "citation": {
+    "style": "IEEE",
+    "numbered": true,
+    "maxReferences": 55
   },
   "keywords": {
     "min": 3,
     "max": 6
+  "layout": {
+    "columns": "double",
+    "pageSize": "Letter",
+    "fontFamily": "Times New Roman",
+    "fontSizePt": 10.0,
+    "documentClass": "IEEEtran.cls",
+    "lineSpacing": 1.0,
+    "marginsCm": { "top": 1.9, "bottom": 2.54, "left": 1.6, "right": 1.6 },
+    "maxPages": 12
+  },
+  "figures": {
+    "maxFigures": 12,
+    "maxTables": 6,
+    "minDpi": 300,
+    "formats": ["pdf", "eps", "tiff", "png"]
+  },
+  "submission": {
+    "fileFormats": ["pdf", "tex", "docx"],
+    "reviewType": "single_blind",
+    "coverLetterRequired": true,
+    "orcidRequired": true,
+    "highlightsRequired": false
+  },
+  "additionalGuidelines": [
+    {
+      "category": "formatting",
+      "title": "Continuous Line Numbering",
+      "requirement": "Include continuous line numbering throughout the review manuscript."
+    },
+    {
+      "category": "conditional_inclusion",
+      "title": "Clinical Trial Registration",
+      "requirement": "Include trial registry name and registration number at the end of the abstract.",
+      "condition": "If reporting a clinical trial",
+      "articleType": "Research Article"
+    }
+  ]
+}
+```
+
+Per-field quotes, grounding confidence, and origin (`extracted`, `publisher_default`, or `edited`) are stored alongside `rules` in `guideline_rules.provenance`:
+
+```json
+{
+  "general.maxWords": {
+    "confidence": "high",
+    "evidence": "Regular papers should not exceed 8,000 words...",
+    "source": "extracted",
+    "edited": false
+  },
+  "layout.documentClass": {
+    "confidence": "high",
+    "evidence": "Not explicitly stated on page — auto-filled from standard IEEE house template defaults.",
+    "source": "publisher_default",
+    "edited": false
   }
 }
 ```
@@ -257,9 +345,20 @@ PublishAid extracts, normalizes, validates, and manages publisher author guideli
 4. **Verbatim Grounding & Validation (`grounding.py` & `schema.py`)**:
    - Every extracted field requires a verbatim evidence quote matching cleaned source text.
    - Low-confidence matches (<0.85) require explicit acknowledgment before activation.
+3. **Structured Extraction & Publisher House Defaults (`gemini_client.py`, `prompts/v1.txt` & `extractor.py`)**:
+   - Driven by Google Gemini (`gemini-flash-lite-latest` default with automatic fallback rotation across Flash/Flash-Lite models on rate limits or transient errors) with `response_mime_type="application/json"`.
+   - Neutralized `<guidelines>` delimiter sanitization prevents prompt injection from untrusted webpage content.
+   - Extracts explicit Schema v1 rule groups (`general`, `citation`, `layout`, `figures`, `submission`, `articleTypes`) **plus** publishing-critical **`additionalGuidelines`** categorized into `formatting`, `required_inclusion`, `conditional_inclusion` (with trigger `condition`), and `other`.
+   - When the publisher matches one of the 5 canonical publishers (`IEEE`, `ACM`, `Elsevier`, `Springer`, `Wiley`) via linked journal metadata or URL domain, `apply_publisher_defaults()` backfills unmentioned house-template invariants (`documentClass`, house typography/citation defaults, `minDpi`) with `source: "publisher_default"` without guessing journal-specific limits (`maxWords`, `maxPages`, `reviewType`, etc.).
+4. **Verbatim Grounding, Provenance & Review (`grounding.py`, `schema.py` & `ruleset_service.py`)**:
+   - Every extracted field is deterministically cross-checked against the cleaned source text (exact normalized substring or ≥90% RapidFuzz partial match), producing `high`, `medium`, or `low` confidence scores and storing up to 300-character verbatim quotes.
+   - Provenance tracks `source` (`"extracted"`, `"publisher_default"`, or `"edited"`) so the frontend review UI can display clickable `Extracted`, `Needs Review`, `Publisher Default`, and `Edited` quote-inspector badges.
+   - Unedited `low`-confidence (`Needs Review`) fields require explicit confirmation (`acknowledgedFields`) before saving.
 5. **Quota & Cache Protection (`runner.py`)**:
    - Max 2 concurrent extractions per user; max 20 extractions/day per user.
    - SHA-256 deduplication avoids re-extracting identical text within a 30-day window.
+   - Max 2 concurrent extractions per user; max 20 LLM extractions per rolling 24 hours per user.
+   - SHA-256 deduplication reuses recent drafts for identical cleaned guideline text.
 
 ### API Endpoints
 * **`GET /guidelines/schema`**: Returns the JSON Schema specification for Rules v1.
@@ -287,9 +386,14 @@ PublishAid includes 5 hand-verified seed rule sets (`backend/seed/guideline_rule
 * `elsevier_neurocomputing.json`
 * `springer_lncs.json`
 * `acm_tog.json`
+### Seed Catalog & Rule Sets
+* `scripts/seed_journals.py` seeds the 50-journal catalog (`backend/seed/journals.csv`) and normalizes every journal's `publisher` into one of the 5 canonical categories: `Elsevier`, `Springer`, `ACM`, `Wiley`, or `IEEE`.
+* `backend/seed/guideline_rules/` contains pre-extracted seed rule sets for the catalog journals (plus reference fixtures such as `ieee_tpami.json`, `nature.json`, `elsevier_neurocomputing.json`, `springer_lncs.json`, and `acm_tog.json`).
 
 To re-seed or evaluate live extraction against the gold standard:
+To re-seed journals and system guideline rules:
 ```bash
+python -m scripts.seed_journals
 python -m scripts.seed_guideline_rules
 python -m scripts.eval_guidelines
 ```
@@ -308,4 +412,4 @@ python -m scripts.eval_guidelines
   ```bash
   python -m scripts.seed_journals --reset
   python -m scripts.embed_journals --force
-  ```
+  ```

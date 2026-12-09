@@ -696,3 +696,40 @@ def test_extended_citation_styles_from_haziq():
     ]:
         c = CitationRules.model_validate({"style": style_name})
         assert c.style == style_name
+
+
+def test_additional_guidelines_schema_and_ruleset_validation():
+    """GuidelineRuleSchema and validate_rules_payload accept structured additionalGuidelines."""
+    from app.services.guidelines.schema import AdditionalGuidelineItem, get_schema_metadata
+    from app.services.guidelines.ruleset_service import validate_rules_payload
+
+    item = AdditionalGuidelineItem(
+        category="conditional-inclusion",
+        title="  Clinical Trial Registration  ",
+        requirement="Include registry name and number at the end of the abstract.",
+        condition="If reporting a human clinical trial",
+    )
+    assert item.category == "conditional_inclusion"
+    assert item.title == "Clinical Trial Registration"
+
+    # Unrecognized category falls back cleanly to 'other'
+    fallback = AdditionalGuidelineItem(
+        category="unrecognized_bucket",
+        title="Conference Extension Rule",
+        requirement="At least 30% new material is required compared to the conference version.",
+        condition="null",
+    )
+    assert fallback.category == "other"
+    assert fallback.condition is None
+
+    validated = validate_rules_payload({
+        "schemaVersion": 1,
+        "additionalGuidelines": [
+            item.model_dump(exclude_none=True),
+            fallback.model_dump(exclude_none=True),
+        ],
+    })
+    assert len(validated["additionalGuidelines"]) == 2
+    meta = get_schema_metadata()
+    assert "additionalGuidelineCategories" in meta["enums"]
+

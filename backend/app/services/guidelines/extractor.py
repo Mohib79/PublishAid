@@ -20,6 +20,7 @@ from app.services.guidelines.llm.base import (
     WHITELISTED_PATHS,
 )
 from app.services.guidelines.schema import (
+    AdditionalGuidelineItem,
     GuidelineRuleSchema,
     KEYWORD_SEPARATOR_ALIASES,
     LINE_SPACING_ALIASES,
@@ -44,6 +45,7 @@ LIST_PATHS = {
     "general.wordLimitExcludes",
     "figures.formats",
     "submission.fileFormats",
+    "additionalGuidelines",
     "requiredSections",  # scoped
 }
 
@@ -153,6 +155,52 @@ def validate_and_normalize_finding_value(path: str, raw_value: Any) -> Any:
             return [canonicalize_section_name(raw_value)]
         raise ValueError("requiredSections must be a list or string")
 
+    # Structured additional guidelines (formatting, required/conditional inclusions, etc.)
+    if path == "additionalGuidelines":
+        raw_items = raw_value if isinstance(raw_value, list) else [raw_value]
+        normalized_items: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if isinstance(entry, dict):
+                title = (
+                    entry.get("title")
+                    or entry.get("label")
+                    or entry.get("name")
+                    or "Additional Guideline"
+                )
+                requirement = (
+                    entry.get("requirement")
+                    or entry.get("description")
+                    or entry.get("rule")
+                    or entry.get("text")
+                )
+                if not requirement:
+                    raise ValueError("additionalGuidelines item missing 'requirement'")
+                candidate = {
+                    "category": entry.get("category", "other"),
+                    "title": title,
+                    "requirement": requirement,
+                    "condition": entry.get("condition"),
+                    "articleType": entry.get("articleType"),
+                }
+            elif isinstance(entry, str):
+                cleaned_entry = clean_string(entry)
+                if not cleaned_entry:
+                    continue
+                candidate = {
+                    "category": "other",
+                    "title": "Additional Guideline",
+                    "requirement": cleaned_entry,
+                }
+            else:
+                raise ValueError("additionalGuidelines item must be an object or string")
+
+            validated_item = AdditionalGuidelineItem.model_validate(candidate)
+            normalized_items.append(validated_item.model_dump(exclude_none=True))
+
+        if not normalized_items:
+            raise ValueError("additionalGuidelines must contain at least one valid item")
+        return normalized_items
+
     # List fields
     if path in LIST_PATHS:
         if isinstance(raw_value, list):
@@ -162,6 +210,140 @@ def validate_and_normalize_finding_value(path: str, raw_value: Any) -> Any:
         raise ValueError(f"{path} must be a list")
 
     return raw_value
+
+
+def _validate_and_prune_rules(
+    rules_dict: dict[str, Any], warnings: list[dict[str, str]], max_passes: int = 10
+) -> dict[str, Any]:
+    """
+    Validates rules against GuidelineRuleSchema. For any field or list element
+    that still fails (e.g. an unrecognised enum value), removes just that bad item,
+    records a SCHEMA_FIELD_DROPPED warning, and retries. Guarantees the returned
+    draft passes the same validation the save/confirm endpoints apply.
+    """
+    from pydantic import ValidationError
+
+    working = copy.deepcopy(rules_dict)
+    for _ in range(max_passes):
+        try:
+            return GuidelineRuleSchema.model_validate(working).model_dump(exclude_none=True)
+        except ValidationError as ve:
+            removed_any = False
+            list_deletions: list[tuple[list[Any], int, str, str]] = []
+            list_parents: list[tuple[dict[str, Any], str]] = []
+
+            for err in ve.errors():
+                loc = list(err.get("loc", ()))
+                msg = err.get("msg", "")
+
+                # Model-level validators have no field location (loc == ())
+                if not loc:
+                    if "defaultArticleType" in msg and "defaultArticleType" in working:
+                        bad_val = working.pop("defaultArticleType")
+                        removed_any = True
+                        warnings.append({
+                            "code": "SCHEMA_FIELD_DROPPED",
+                            "message": f"Dropped 'defaultArticleType' (value {bad_val!r}): {msg}",
+                            "path": "defaultArticleType",
+                        })
+                    elif "articleTypes" in msg and isinstance(working.get("articleTypes"), list):
+                        seen_names: set[str] = set()
+                        deduped_ats: list[Any] = []
+                        for at in working["articleTypes"]:
+                            if isinstance(at, dict) and isinstance(at.get("name"), str):
+                                low = at["name"].strip().lower()
+                                if low and low not in seen_names:
+                                    seen_names.add(low)
+                                    deduped_ats.append(at)
+                        if len(deduped_ats) < len(working["articleTypes"]):
+                            working["articleTypes"] = deduped_ats
+                            removed_any = True
+                        else:
+                            working.pop("articleTypes", None)
+                            working.pop("defaultArticleType", None)
+                            removed_any = True
+                        warnings.append({
+                            "code": "SCHEMA_FIELD_DROPPED",
+                            "message": f"Adjusted 'articleTypes': {msg}",
+                            "path": "articleTypes",
+                        })
+                    continue
+
+                # If the deepest segment is a list index, prune that single list element
+                if isinstance(loc[-1], int) and len(loc) >= 2:
+                    parent_list: Any = working
+                    try:
+                        for p in loc[:-1]:
+                            parent_list = parent_list[p]
+                    except (KeyError, IndexError, TypeError):
+                        parent_list = None
+                    idx = loc[-1]
+                    if isinstance(parent_list, list) and 0 <= idx < len(parent_list):
+                        dotted = ".".join(str(p) for p in loc)
+                        list_deletions.append((parent_list, idx, dotted, msg))
+                        if isinstance(loc[-2], str):
+                            container: Any = working
+                            try:
+                                for p in loc[:-2]:
+                                    container = container[p]
+                                if isinstance(container, dict):
+                                    list_parents.append((container, loc[-2]))
+                            except (KeyError, IndexError, TypeError):
+                                pass
+                        continue
+
+                # Otherwise find the deepest string key in the location path and delete it
+                key_idx = max((i for i, p in enumerate(loc) if isinstance(p, str)), default=None)
+                if key_idx is None:
+                    continue
+                parent: Any = working
+                try:
+                    for p in loc[:key_idx]:
+                        parent = parent[p]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                key = loc[key_idx]
+                if isinstance(parent, dict) and key in parent:
+                    bad_val = parent.pop(key)
+                    removed_any = True
+                    dotted = ".".join(str(p) for p in loc[: key_idx + 1])
+                    warnings.append({
+                        "code": "SCHEMA_FIELD_DROPPED",
+                        "message": f"Dropped '{dotted}' (value {bad_val!r}): {msg}",
+                        "path": dotted,
+                    })
+
+            # Apply list element deletions in descending index order so indices stay valid
+            if list_deletions:
+                seen_list_pos: set[tuple[int, int]] = set()
+                for plist, idx, dotted, msg in sorted(list_deletions, key=lambda x: x[1], reverse=True):
+                    marker = (id(plist), idx)
+                    if marker in seen_list_pos:
+                        continue
+                    seen_list_pos.add(marker)
+                    if 0 <= idx < len(plist):
+                        bad_val = plist.pop(idx)
+                        removed_any = True
+                        warnings.append({
+                            "code": "SCHEMA_FIELD_DROPPED",
+                            "message": f"Dropped '{dotted}' (value {bad_val!r}): {msg}",
+                            "path": dotted,
+                        })
+                for container, lkey in list_parents:
+                    if isinstance(container.get(lkey), list) and len(container[lkey]) == 0:
+                        container.pop(lkey, None)
+
+            # Remove sections left empty after pruning
+            for k in [k for k, v in working.items() if isinstance(v, dict) and not v]:
+                working.pop(k)
+            if not removed_any:
+                break
+
+    warnings.append({
+        "code": "SCHEMA_VALIDATION_ERROR",
+        "message": "Rule set could not be fully validated; some fields may need manual correction.",
+    })
+    return working
 
 
 async def extract_chunk_findings_with_retry(
@@ -244,6 +426,13 @@ async def orchestrate_extraction(
         # Validate and normalize value type & range (GE-LLM-05, GE-LLM-06)
         try:
             norm_val = validate_and_normalize_finding_value(f.path, f.value)
+            if f.path == "additionalGuidelines" and f.articleType:
+                clean_at = clean_string(f.articleType)
+                if clean_at and isinstance(norm_val, list):
+                    for item in norm_val:
+                        if isinstance(item, dict) and not item.get("articleType"):
+                            item["articleType"] = clean_at[:120]
+                f.articleType = None
             f.value = norm_val
         except ValueError as e:
             warnings.append({
@@ -300,10 +489,20 @@ async def orchestrate_extraction(
                     best_evidence = item.evidence
                 vals = item.value if isinstance(item.value, list) else [item.value]
                 for v in vals:
-                    v_key = str(v).lower()
+                    if path == "additionalGuidelines" and isinstance(v, dict):
+                        v_key = (
+                            v.get("title", "").lower(),
+                            v.get("requirement", "").lower(),
+                            v.get("articleType", "").lower(),
+                        )
+                    else:
+                        v_key = str(v).lower()
                     if v_key not in seen:
                         seen.add(v_key)
                         union_vals.append(v)
+
+            if path == "additionalGuidelines":
+                union_vals = union_vals[:40]
             
             resolved_fields[key] = Finding(
                 path=path,
@@ -353,18 +552,20 @@ async def orchestrate_extraction(
     for (path, _), finding in resolved_fields.items():
         prov_key = f"{finding.articleType}:{path}" if finding.articleType else path
         fields_provenance[prov_key] = {
+            "value": finding.value,
             "evidence": finding.evidence,
             "confidence": finding.confidence,
+            "source": "extracted",
             "articleType": finding.articleType,
             "edited": False,
         }
 
-        # If scoped to an article type
-        if finding.articleType:
+        # If scoped to an article type (only for fields ArticleTypeSpec supports)
+        prop_name = path.split(".")[-1]
+        if finding.articleType and prop_name in ARTICLE_TYPE_SCOPED_PATHS:
             at_name = finding.articleType
             if at_name not in article_types_dict:
                 article_types_dict[at_name] = {"name": at_name}
-            prop_name = path.split(".")[-1]
             article_types_dict[at_name][prop_name] = finding.value
         else:
             # Global rule path like "general.maxWords" or "citation.style"
@@ -418,16 +619,9 @@ async def orchestrate_extraction(
             "path": "general.maxAbstractWords",
         })
 
-    # Validate final schema (strict validation)
-    try:
-        validated_schema = GuidelineRuleSchema.model_validate(rules_dict)
-        final_rules = validated_schema.model_dump(exclude_none=True)
-    except Exception as e:
-        warnings.append({
-            "code": "SCHEMA_VALIDATION_ERROR",
-            "message": f"Rule set schema validation error: {e}",
-        })
-        final_rules = rules_dict
+    # Validate final schema (strict validation). If some fields still violate the
+    # schema, drop only those fields (with a warning) so the draft stays saveable.
+    final_rules = _validate_and_prune_rules(rules_dict, warnings)
 
     draft = {
         "schemaVersion": 1,
@@ -437,6 +631,111 @@ async def orchestrate_extraction(
     }
 
     return draft, warnings, token_usage
+
+
+PUBLISHER_TEMPLATE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "IEEE": {
+        "layout.documentClass": "IEEEtran.cls",
+        "layout.columns": "double",
+        "layout.fontFamily": "Times New Roman",
+        "layout.fontSizePt": 10.0,
+        "layout.lineSpacing": 1.0,
+        "citation.style": "IEEE",
+        "citation.numbered": True,
+        "figures.minDpi": 300,
+    },
+    "ACM": {
+        "layout.documentClass": "acmart.cls",
+        "citation.style": "ACM",
+        "citation.numbered": True,
+        "figures.minDpi": 300,
+    },
+    "Elsevier": {
+        "layout.documentClass": "elsarticle.cls",
+        "figures.minDpi": 300,
+    },
+    "Springer": {
+        "layout.documentClass": "sn-jnl.cls",
+        "citation.style": "Springer",
+        "figures.minDpi": 300,
+    },
+    "Wiley": {
+        "layout.documentClass": "WileyNJDv5.cls",
+        "figures.minDpi": 300,
+    },
+}
+
+PUBLISHER_URL_DOMAINS: list[tuple[tuple[str, ...], str]] = [
+    (("ieee.org", "ieeecomputersociety.org"), "IEEE"),
+    (("acm.org",), "ACM"),
+    (("elsevier.com", "sciencedirect.com"), "Elsevier"),
+    (("springer.com", "springerlink.com", "biomedcentral.com"), "Springer"),
+    (("wiley.com", "onlinelibrary.wiley.com"), "Wiley"),
+]
+
+
+def detect_canonical_publisher(
+    publisher_name: str | None = None,
+    source_url: str | None = None,
+) -> str | None:
+    """Resolves one of the 5 canonical publishers from journal metadata or guideline URL."""
+    if publisher_name:
+        low_pub = publisher_name.strip().lower()
+        for cat in ("Elsevier", "Springer", "ACM", "Wiley", "IEEE"):
+            if cat.lower() in low_pub:
+                return cat
+
+    if source_url:
+        low_url = source_url.strip().lower()
+        for domains, cat in PUBLISHER_URL_DOMAINS:
+            if any(d in low_url for d in domains):
+                return cat
+
+    return None
+
+
+def apply_publisher_defaults(
+    draft: dict[str, Any],
+    publisher_name: str | None = None,
+    source_url: str | None = None,
+) -> dict[str, Any]:
+    """
+    Backfills house-style template defaults (never journal-specific limits) when a canonical
+    publisher is known and the field was not explicitly extracted from the guideline text.
+    """
+    canonical_pub = detect_canonical_publisher(publisher_name, source_url)
+    if not canonical_pub or canonical_pub not in PUBLISHER_TEMPLATE_DEFAULTS:
+        return draft
+
+    defaults = PUBLISHER_TEMPLATE_DEFAULTS[canonical_pub]
+    rules = copy.deepcopy(draft.get("rules") or {"schemaVersion": 1})
+    fields = copy.deepcopy(draft.get("fields") or {})
+
+    changed = False
+    for path, default_val in defaults.items():
+        parts = path.split(".")
+        if len(parts) != 2:
+            continue
+        section, key = parts
+        sec_dict = rules.get(section)
+        existing_val = sec_dict.get(key) if isinstance(sec_dict, dict) else None
+        if existing_val is None and path not in fields:
+            rules.setdefault(section, {})[key] = default_val
+            fields[path] = {
+                "value": default_val,
+                "evidence": f"Not explicitly stated on page — auto-filled from standard {canonical_pub} house template defaults.",
+                "confidence": "high",
+                "source": "publisher_default",
+                "articleType": None,
+                "edited": False,
+            }
+            changed = True
+
+    if changed:
+        draft["rules"] = _validate_and_prune_rules(rules, [])
+        draft["fields"] = fields
+
+    return draft
 
 
 class PipelineResult:

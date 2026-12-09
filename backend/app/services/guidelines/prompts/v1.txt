@@ -27,15 +27,29 @@ figures.maxFigures, figures.maxTables, figures.formats, figures.minDpi,
 submission.fileFormats, submission.reviewType, submission.templateUrl,
 submission.coverLetterRequired, submission.highlightsRequired, submission.orcidRequired,
 submission.highlightCount, submission.highlightLengthChars,
-articleTypes, defaultArticleType, other
+articleTypes, defaultArticleType, other, additionalGuidelines
 
 Field conventions:
+- general.abstractStructure: exactly one of "structured", "unstructured"
 - general.keywordSeparator: "comma", "semicolon", or "bullet"
 - general.requiredStatements: list from ["ethics", "conflictOfInterest", "dataAvailability", "funding", "authorContributions", "acknowledgements", "consentForPublication", "creditStatement", "generativeAI"]
 - layout.documentClass: exact LaTeX class name if stated (e.g. "IEEEtran.cls", "article.cls", "acmart.cls", "elsarticle.cls", "WileyNJDv5.cls", "sn-jnl.cls")
 - Font sizes (fontSizePt, fontSizeTitlePt, fontSizeFigureCaptionPt, fontSizeTableCaptionPt): plain numbers in points (pt)
 - Margins (layout.marginsCm.*): convert inches or mm to centimetres (cm) as plain numbers (1 inch = 2.54 cm)
 - layout.lineSpacing: plain number (e.g. 1.0, 1.5, 2.0)
+- layout.columns: exactly one of "single", "double", "either"
+- layout.pageSize: exactly one of "A4", "Letter", "either"
+- figures.formats: list from ["tiff", "eps", "png", "jpg", "pdf", "svg"]
+- submission.fileFormats: list from ["docx", "tex", "pdf", "rtf", "txt"] (LaTeX = "tex", Word = "docx")
+- submission.reviewType: exactly one of "single_blind", "double_blind", "open"
+- articleType: only set it for maxWords, maxAbstractWords, requiredSections, maxFigures, maxTables, maxReferences or notes; all other rules use articleType null
+- additionalGuidelines: Use this path to capture any other important publishing requirements explicitly stated in the text that are NOT already covered by the specific paths above (never duplicate rules already reported in general.*, citation.*, layout.*, figures.*, or submission.*). Emit one finding per distinct requirement so each has its own supporting evidence quote, with "value" formatted as an object:
+  {"category": "formatting" | "required_inclusion" | "conditional_inclusion" | "other", "title": "<concise rule title, max 120 chars>", "requirement": "<clear actionable rule, max 500 chars>", "condition": "<trigger condition when applicable, or null if unconditional>"}
+  Categories to extract into additionalGuidelines:
+  * "formatting": extra formatting rules such as line/page numbering, equation numbering or formatting, table styling/caption placement, section numbering depth, running head / short title limits, SI units, nomenclature/abbreviations, footnotes, or appendices.
+  * "required_inclusion": mandatory elements every submission must include beyond requiredSections/requiredStatements, such as graphical abstracts, plain-language/lay summaries, key points, author biographies/photos, separate title-page details, double-blind anonymization/de-identification steps, or mandatory supplementary files.
+  * "conditional_inclusion": requirements that apply only under specific circumstances (always populate "condition"), such as clinical trial registration details if reporting a trial, reporting checklists (CONSORT, PRISMA, STROBE, ARRIVE) for specific study designs, IRB/animal protocol numbers if involving humans or animals, code/data repository links or accession numbers when applicable, copyright permissions for reproduced figures/tables, or specific AI tool usage disclosures if AI was used.
+  * "other": any other publishing-critical submission constraint or policy (e.g. conference-extension new-material percentages, preprint policies, self-citation limits, or supplementary file size limits).
 
 USER
 <guidelines>

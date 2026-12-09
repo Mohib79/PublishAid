@@ -56,10 +56,11 @@ WHITELISTED_PATHS = {
     "submission.orcidRequired",
     "submission.highlightCount",
     "submission.highlightLengthChars",
-    # Article Types
+    # Article Types & Additional Guidelines
     "articleTypes",
     "defaultArticleType",
     "other",
+    "additionalGuidelines",
     # Scoped Article Type paths (when articleType is specified)
     "maxWords",
     "maxAbstractWords",

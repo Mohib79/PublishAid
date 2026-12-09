@@ -27,7 +27,7 @@ from app.services.guidelines.cleaner import (
     CleanError,
 )
 from app.services.guidelines.chunker import build_text_chunks
-from app.services.guidelines.extractor import orchestrate_extraction
+from app.services.guidelines.extractor import apply_publisher_defaults, orchestrate_extraction
 from app.services.guidelines.llm.base import BaseLLMClient, LLMError
 from app.services.guidelines.llm.fake_client import FakeLLMClient
 from app.services.guidelines.llm.gemini_client import GeminiLLMClient
@@ -267,8 +267,15 @@ async def run_extraction_job(extraction_id: int, session_factory) -> None:
         
         cached_job = find_cached_extraction(db, job.user_id, text_hash, getattr(client, "model_name", "fake"))
         if cached_job and cached_job.draft:
-            job.draft = cached_job.draft
-            job.warnings = cached_job.warnings
+            # Re-validate cached drafts so drafts produced by older code stay saveable
+            from app.services.guidelines.extractor import _validate_and_prune_rules
+            cached_draft = dict(cached_job.draft)
+            cached_warnings = list(cached_job.warnings or [])
+            cached_draft["rules"] = _validate_and_prune_rules(
+                cached_draft.get("rules") or {"schemaVersion": 1}, cached_warnings
+            )
+            job.draft = cached_draft
+            job.warnings = cached_warnings
             job.cached = True
             job.status = "completed"
             job.step = "done"
@@ -278,11 +285,19 @@ async def run_extraction_job(extraction_id: int, session_factory) -> None:
         db.commit()
 
     # Step 3: Chunking & Step 4: Extracting
+    journal_publisher: str | None = None
+    job_source_url: str | None = final_url
     with session_factory() as db:
         job = db.get(GuidelineExtraction, extraction_id)
         if job.status == "cancelled":
             return
         job.step = "extracting"
+        if not job_source_url:
+            job_source_url = job.final_url or job.source_url
+        if job.journal_id:
+            j_obj = db.get(Journal, job.journal_id)
+            if j_obj:
+                journal_publisher = j_obj.publisher
         db.commit()
 
     chunks, chunk_warnings = build_text_chunks(cleaned_text)
@@ -292,6 +307,11 @@ async def run_extraction_job(extraction_id: int, session_factory) -> None:
     try:
         draft, extract_warnings, token_usage = await orchestrate_extraction(
             chunks, client, source_text=cleaned_text
+        )
+        draft = apply_publisher_defaults(
+            draft,
+            publisher_name=journal_publisher,
+            source_url=job_source_url,
         )
         if extract_warnings:
             warnings.extend(extract_warnings)

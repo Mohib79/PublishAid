@@ -12,6 +12,16 @@ from app.db.session import SessionLocal
 from app.db.models.journal import Journal
 
 SEED_CSV_PATH = Path(__file__).resolve().parent.parent / "seed" / "journals.csv"
+PUBLISHER_CATEGORIES = ("Elsevier", "Springer", "ACM", "Wiley", "IEEE")
+
+
+def normalize_publisher(raw_publisher: str) -> str | None:
+    """Map raw CSV publisher string to one of the 5 canonical categories."""
+    lowered = raw_publisher.strip().lower()
+    for category in PUBLISHER_CATEGORIES:
+        if category.lower() in lowered:
+            return category
+    return None
 
 def parse_float(val: str) -> float | None:
     if not val or not val.strip():
@@ -53,7 +63,8 @@ def seed_journals(csv_path: Path = SEED_CSV_PATH, reset: bool = False):
                 session.flush()
             for idx, row in enumerate(rows, start=1):
                 title = row.get("journal_title", "").strip()
-                publisher = row.get("publisher", "").strip()
+                raw_publisher = row.get("publisher", "").strip()
+                publisher = normalize_publisher(raw_publisher)
                 issn = row.get("issn", "").strip() or None
                 aims_and_scope = (
                     row.get("aims_and_scope", "")
@@ -63,7 +74,7 @@ def seed_journals(csv_path: Path = SEED_CSV_PATH, reset: bool = False):
                 )
 
                 if not title or not publisher or not aims_and_scope:
-                    print(f"  [Row {idx}] Skipped: Missing required title, publisher, or aims_and_scope")
+                    print(f"  [Row {idx}] Skipped: Missing required title, aims_and_scope, or valid publisher ('{raw_publisher}')")
                     skipped_count += 1
                     continue
 

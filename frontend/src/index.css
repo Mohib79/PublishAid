@@ -19,6 +19,11 @@
     font-family: 'Inter', sans-serif;
   }
 
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: #0F766E;
+  }
+
   /* Modern native select styling */
   select {
     appearance: none;

@@ -145,6 +145,7 @@ export interface GuidelineExtractionError {
 export interface GuidelineFieldProvenance {
   confidence: 'high' | 'medium' | 'low';
   evidence?: string | null;
+  source?: 'extracted' | 'publisher_default' | 'edited' | string | null;
   articleType?: string | null;
   edited?: boolean;
 }
