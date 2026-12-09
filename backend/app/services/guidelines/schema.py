@@ -631,6 +631,74 @@ class OtherNote(StrictBase):
         return s
 
 
+AdditionalGuidelineCategoryEnum = Literal[
+    "formatting",
+    "required_inclusion",
+    "conditional_inclusion",
+    "other",
+]
+
+ADDITIONAL_GUIDELINE_CATEGORY_ALIASES: dict[str, str] = {
+    "formatting": "formatting",
+    "format": "formatting",
+    "layout": "formatting",
+    "style": "formatting",
+    "required_inclusion": "required_inclusion",
+    "required": "required_inclusion",
+    "required inclusion": "required_inclusion",
+    "mandatory": "required_inclusion",
+    "inclusion": "required_inclusion",
+    "conditional_inclusion": "conditional_inclusion",
+    "conditional": "conditional_inclusion",
+    "conditional inclusion": "conditional_inclusion",
+    "if_applicable": "conditional_inclusion",
+    "other": "other",
+}
+
+
+class AdditionalGuidelineItem(StrictBase):
+    category: AdditionalGuidelineCategoryEnum = "other"
+    title: str = Field(min_length=1, max_length=120)
+    requirement: str = Field(min_length=1, max_length=500)
+    condition: str | None = Field(default=None, max_length=300)
+    articleType: str | None = Field(default=None, max_length=120)
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _normalize_category(cls, v: Any) -> str:
+        if v is None:
+            return "other"
+        s = (clean_string(str(v)) or "").lower().replace("-", "_")
+        return ADDITIONAL_GUIDELINE_CATEGORY_ALIASES.get(s, "other")
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_title(cls, v: Any) -> str:
+        s = clean_string(str(v)) if v is not None else ""
+        if not s:
+            raise ValueError("title must not be empty")
+        return s[:120]
+
+    @field_validator("requirement", mode="before")
+    @classmethod
+    def _clean_requirement(cls, v: Any) -> str:
+        s = clean_string(str(v)) if v is not None else ""
+        if not s:
+            raise ValueError("requirement must not be empty")
+        return s[:500]
+
+    @field_validator("condition", "articleType", mode="before")
+    @classmethod
+    def _clean_optional_str(cls, v: Any, info: Any) -> str | None:
+        if v is None:
+            return None
+        s = clean_string(str(v))
+        if not s or s.lower() in ("null", "none", "n/a"):
+            return None
+        max_len = 300 if info.field_name == "condition" else 120
+        return s[:max_len]
+
+
 # ---------------------------------------------------------------------------
 # Top-Level Guideline Rule Model (Version 1 Contract)
 # ---------------------------------------------------------------------------
@@ -645,6 +713,7 @@ class GuidelineRuleSchema(StrictBase):
     articleTypes: list[ArticleTypeSpec] | None = Field(default=None, max_length=15)
     defaultArticleType: str | None = None
     other: list[OtherNote] | None = Field(default=None, max_length=20)
+    additionalGuidelines: list[AdditionalGuidelineItem] | None = Field(default=None, max_length=40)
 
     @model_validator(mode="after")
     def _validate_article_types_and_defaults(self) -> GuidelineRuleSchema:
@@ -706,6 +775,12 @@ def get_schema_metadata() -> dict[str, Any]:
             "submissionFileFormats": ["docx", "tex", "pdf", "rtf", "txt"],
             "reviewTypes": ["single_blind", "double_blind", "open"],
             "abstractStructure": ["structured", "unstructured"],
+            "additionalGuidelineCategories": [
+                "formatting",
+                "required_inclusion",
+                "conditional_inclusion",
+                "other",
+            ],
         },
         "ranges": {
             "general.maxWords": {"min": 100, "max": 100000},

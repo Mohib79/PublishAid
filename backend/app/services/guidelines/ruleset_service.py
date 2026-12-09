@@ -36,6 +36,7 @@ def has_any_rules(schema_obj: GuidelineRuleSchema) -> bool:
         schema_obj.submission,
         schema_obj.articleTypes,
         schema_obj.other,
+        schema_obj.additionalGuidelines,
     ]
     for s in sections:
         if s is not None:
@@ -101,7 +102,7 @@ def check_unreviewed_low_confidence_fields(
                 continue
 
             # Check if user edited the field value
-            draft_val = info.get("value")
+            draft_val = info.get("value") if "value" in info else get_field_value_by_path(draft.get("rules", {}), path)
             submitted_val = get_field_value_by_path(submitted_rules, path)
 
             # If user value matches draft value exactly (or neither changed), it wasn't edited
@@ -137,11 +138,13 @@ def build_ruleset_provenance(
                     # Leaf field
                     if path in draft_fields:
                         df = draft_fields[path]
-                        draft_val = df.get("value")
+                        draft_val = df.get("value") if "value" in df else get_field_value_by_path((draft or {}).get("rules", {}), path)
                         is_edited = (v != draft_val)
+                        orig_source = df.get("source", "extracted")
                         provenance[path] = {
                             "confidence": df.get("confidence", "high"),
                             "evidence": df.get("evidence"),
+                            "source": "edited" if is_edited else orig_source,
                             "edited": is_edited,
                         }
                     elif path in prev_prov:

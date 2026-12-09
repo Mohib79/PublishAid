@@ -20,6 +20,7 @@ from app.services.guidelines.llm.base import (
     WHITELISTED_PATHS,
 )
 from app.services.guidelines.schema import (
+    AdditionalGuidelineItem,
     GuidelineRuleSchema,
     KEYWORD_SEPARATOR_ALIASES,
     LINE_SPACING_ALIASES,
@@ -44,6 +45,7 @@ LIST_PATHS = {
     "general.wordLimitExcludes",
     "figures.formats",
     "submission.fileFormats",
+    "additionalGuidelines",
     "requiredSections",  # scoped
 }
 
@@ -153,6 +155,52 @@ def validate_and_normalize_finding_value(path: str, raw_value: Any) -> Any:
             return [canonicalize_section_name(raw_value)]
         raise ValueError("requiredSections must be a list or string")
 
+    # Structured additional guidelines (formatting, required/conditional inclusions, etc.)
+    if path == "additionalGuidelines":
+        raw_items = raw_value if isinstance(raw_value, list) else [raw_value]
+        normalized_items: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if isinstance(entry, dict):
+                title = (
+                    entry.get("title")
+                    or entry.get("label")
+                    or entry.get("name")
+                    or "Additional Guideline"
+                )
+                requirement = (
+                    entry.get("requirement")
+                    or entry.get("description")
+                    or entry.get("rule")
+                    or entry.get("text")
+                )
+                if not requirement:
+                    raise ValueError("additionalGuidelines item missing 'requirement'")
+                candidate = {
+                    "category": entry.get("category", "other"),
+                    "title": title,
+                    "requirement": requirement,
+                    "condition": entry.get("condition"),
+                    "articleType": entry.get("articleType"),
+                }
+            elif isinstance(entry, str):
+                cleaned_entry = clean_string(entry)
+                if not cleaned_entry:
+                    continue
+                candidate = {
+                    "category": "other",
+                    "title": "Additional Guideline",
+                    "requirement": cleaned_entry,
+                }
+            else:
+                raise ValueError("additionalGuidelines item must be an object or string")
+
+            validated_item = AdditionalGuidelineItem.model_validate(candidate)
+            normalized_items.append(validated_item.model_dump(exclude_none=True))
+
+        if not normalized_items:
+            raise ValueError("additionalGuidelines must contain at least one valid item")
+        return normalized_items
+
     # List fields
     if path in LIST_PATHS:
         if isinstance(raw_value, list):
@@ -244,6 +292,13 @@ async def orchestrate_extraction(
         # Validate and normalize value type & range (GE-LLM-05, GE-LLM-06)
         try:
             norm_val = validate_and_normalize_finding_value(f.path, f.value)
+            if f.path == "additionalGuidelines" and f.articleType:
+                clean_at = clean_string(f.articleType)
+                if clean_at and isinstance(norm_val, list):
+                    for item in norm_val:
+                        if isinstance(item, dict) and not item.get("articleType"):
+                            item["articleType"] = clean_at[:120]
+                f.articleType = None
             f.value = norm_val
         except ValueError as e:
             warnings.append({
@@ -300,10 +355,20 @@ async def orchestrate_extraction(
                     best_evidence = item.evidence
                 vals = item.value if isinstance(item.value, list) else [item.value]
                 for v in vals:
-                    v_key = str(v).lower()
+                    if path == "additionalGuidelines" and isinstance(v, dict):
+                        v_key = (
+                            v.get("title", "").lower(),
+                            v.get("requirement", "").lower(),
+                            v.get("articleType", "").lower(),
+                        )
+                    else:
+                        v_key = str(v).lower()
                     if v_key not in seen:
                         seen.add(v_key)
                         union_vals.append(v)
+
+            if path == "additionalGuidelines":
+                union_vals = union_vals[:40]
             
             resolved_fields[key] = Finding(
                 path=path,
@@ -353,8 +418,10 @@ async def orchestrate_extraction(
     for (path, _), finding in resolved_fields.items():
         prov_key = f"{finding.articleType}:{path}" if finding.articleType else path
         fields_provenance[prov_key] = {
+            "value": finding.value,
             "evidence": finding.evidence,
             "confidence": finding.confidence,
+            "source": "extracted",
             "articleType": finding.articleType,
             "edited": False,
         }
@@ -437,6 +504,115 @@ async def orchestrate_extraction(
     }
 
     return draft, warnings, token_usage
+
+
+PUBLISHER_TEMPLATE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "IEEE": {
+        "layout.documentClass": "IEEEtran.cls",
+        "layout.columns": "double",
+        "layout.fontFamily": "Times New Roman",
+        "layout.fontSizePt": 10.0,
+        "layout.lineSpacing": 1.0,
+        "citation.style": "IEEE",
+        "citation.numbered": True,
+        "figures.minDpi": 300,
+    },
+    "ACM": {
+        "layout.documentClass": "acmart.cls",
+        "citation.style": "ACM",
+        "citation.numbered": True,
+        "figures.minDpi": 300,
+    },
+    "Elsevier": {
+        "layout.documentClass": "elsarticle.cls",
+        "figures.minDpi": 300,
+    },
+    "Springer": {
+        "layout.documentClass": "sn-jnl.cls",
+        "citation.style": "Springer",
+        "figures.minDpi": 300,
+    },
+    "Wiley": {
+        "layout.documentClass": "WileyNJDv5.cls",
+        "figures.minDpi": 300,
+    },
+}
+
+PUBLISHER_URL_DOMAINS: list[tuple[tuple[str, ...], str]] = [
+    (("ieee.org", "ieeecomputersociety.org"), "IEEE"),
+    (("acm.org",), "ACM"),
+    (("elsevier.com", "sciencedirect.com"), "Elsevier"),
+    (("springer.com", "springerlink.com", "biomedcentral.com"), "Springer"),
+    (("wiley.com", "onlinelibrary.wiley.com"), "Wiley"),
+]
+
+
+def detect_canonical_publisher(
+    publisher_name: str | None = None,
+    source_url: str | None = None,
+) -> str | None:
+    """Resolves one of the 5 canonical publishers from journal metadata or guideline URL."""
+    if publisher_name:
+        low_pub = publisher_name.strip().lower()
+        for cat in ("Elsevier", "Springer", "ACM", "Wiley", "IEEE"):
+            if cat.lower() in low_pub:
+                return cat
+
+    if source_url:
+        low_url = source_url.strip().lower()
+        for domains, cat in PUBLISHER_URL_DOMAINS:
+            if any(d in low_url for d in domains):
+                return cat
+
+    return None
+
+
+def apply_publisher_defaults(
+    draft: dict[str, Any],
+    publisher_name: str | None = None,
+    source_url: str | None = None,
+) -> dict[str, Any]:
+    """
+    Backfills house-style template defaults (never journal-specific limits) when a canonical
+    publisher is known and the field was not explicitly extracted from the guideline text.
+    """
+    canonical_pub = detect_canonical_publisher(publisher_name, source_url)
+    if not canonical_pub or canonical_pub not in PUBLISHER_TEMPLATE_DEFAULTS:
+        return draft
+
+    defaults = PUBLISHER_TEMPLATE_DEFAULTS[canonical_pub]
+    rules = copy.deepcopy(draft.get("rules") or {"schemaVersion": 1})
+    fields = copy.deepcopy(draft.get("fields") or {})
+
+    changed = False
+    for path, default_val in defaults.items():
+        parts = path.split(".")
+        if len(parts) != 2:
+            continue
+        section, key = parts
+        sec_dict = rules.get(section)
+        existing_val = sec_dict.get(key) if isinstance(sec_dict, dict) else None
+        if existing_val is None and path not in fields:
+            rules.setdefault(section, {})[key] = default_val
+            fields[path] = {
+                "value": default_val,
+                "evidence": f"Not explicitly stated on page — auto-filled from standard {canonical_pub} house template defaults.",
+                "confidence": "high",
+                "source": "publisher_default",
+                "articleType": None,
+                "edited": False,
+            }
+            changed = True
+
+    if changed:
+        try:
+            validated = GuidelineRuleSchema.model_validate(rules)
+            draft["rules"] = validated.model_dump(exclude_none=True)
+        except Exception:
+            draft["rules"] = rules
+        draft["fields"] = fields
+
+    return draft
 
 
 class PipelineResult:

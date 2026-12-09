@@ -468,3 +468,130 @@ async def test_extended_haziq_fields_orchestration():
         "generativeAI",
     }
 
+
+@pytest.mark.anyio
+async def test_additional_guidelines_extraction_and_prompt():
+    """Prompt includes additionalGuidelines instructions and orchestrator merges/deduplicates them."""
+    from app.services.guidelines.llm.gemini_client import load_prompt_template
+
+    system_prompt, _ = load_prompt_template("v1")
+    assert "additionalGuidelines" in system_prompt
+    assert "conditional_inclusion" in system_prompt
+    assert "required_inclusion" in system_prompt
+
+    source = (
+        "Manuscripts must include continuous line numbering throughout. "
+        "Every submission must include a graphical abstract alongside the main file. "
+        "If the study reports a clinical trial, include the trial registration number in the abstract. "
+        "Short communications must include a 3-bullet Significance Statement."
+    )
+    findings = [
+        Finding(
+            path="additionalGuidelines",
+            value={
+                "category": "formatting",
+                "title": "Continuous Line Numbering",
+                "requirement": "Include continuous line numbering throughout the manuscript.",
+                "condition": None,
+            },
+            evidence="Manuscripts must include continuous line numbering throughout.",
+        ),
+        # Duplicate finding from another chunk -> should be deduplicated
+        Finding(
+            path="additionalGuidelines",
+            value={
+                "category": "formatting",
+                "title": "Continuous Line Numbering",
+                "requirement": "Include continuous line numbering throughout the manuscript.",
+                "condition": None,
+            },
+            evidence="Manuscripts must include continuous line numbering throughout.",
+        ),
+        Finding(
+            path="additionalGuidelines",
+            value={
+                "category": "required_inclusion",
+                "title": "Graphical Abstract",
+                "requirement": "Submit a graphical abstract alongside the main manuscript file.",
+            },
+            evidence="Every submission must include a graphical abstract alongside the main file.",
+        ),
+        Finding(
+            path="additionalGuidelines",
+            value={
+                "category": "conditional_inclusion",
+                "title": "Clinical Trial Registration",
+                "requirement": "Include the clinical trial registration number in the abstract.",
+                "condition": "If the study reports a clinical trial",
+            },
+            evidence="If the study reports a clinical trial, include the trial registration number in the abstract.",
+        ),
+        Finding(
+            path="additionalGuidelines",
+            value={
+                "category": "required_inclusion",
+                "title": "Significance Statement",
+                "requirement": "Include a 3-bullet Significance Statement.",
+            },
+            evidence="Short communications must include a 3-bullet Significance Statement.",
+            articleType="Short Communication",
+        ),
+    ]
+    client = FakeLLMClient(canned_findings=findings)
+    chunk = TextChunk(0, 1, "Author Instructions", source)
+
+    draft, warnings, _ = await orchestrate_extraction([chunk], client, source_text=source)
+    assert not any(w["code"] == "UNKNOWN_PATH_DROPPED" for w in warnings)
+    assert not any(w["code"] == "SCHEMA_VALIDATION_ERROR" for w in warnings)
+
+    add_rules = draft["rules"]["additionalGuidelines"]
+    assert len(add_rules) == 4
+    assert add_rules[0]["category"] == "formatting"
+    assert add_rules[1]["category"] == "required_inclusion"
+    assert add_rules[2]["category"] == "conditional_inclusion"
+    assert add_rules[2]["condition"] == "If the study reports a clinical trial"
+    assert add_rules[3]["articleType"] == "Short Communication"
+    assert draft["fields"]["additionalGuidelines"]["confidence"] == "high"
+
+
+@pytest.mark.anyio
+async def test_publisher_defaults_backfill_and_provenance():
+    """apply_publisher_defaults fills unmentioned house-style fields without overwriting extracted ones."""
+    from app.services.guidelines.extractor import apply_publisher_defaults
+    from app.services.guidelines.ruleset_service import build_ruleset_provenance
+
+    source = "Manuscripts must not exceed 8000 words and use 11pt body font."
+    findings = [
+        Finding(path="general.maxWords", value=8000, evidence="not exceed 8000 words"),
+        Finding(path="layout.fontSizePt", value=11, evidence="use 11pt body font"),
+    ]
+    client = FakeLLMClient(canned_findings=findings)
+    chunk = TextChunk(0, 1, "IEEE Guide", source)
+
+    draft, _, _ = await orchestrate_extraction([chunk], client, source_text=source)
+    draft = apply_publisher_defaults(draft, publisher_name="IEEE")
+
+    # Explicitly extracted 11pt is preserved over IEEE 10pt default
+    assert draft["rules"]["layout"]["fontSizePt"] == 11.0
+    assert draft["fields"]["layout.fontSizePt"]["source"] == "extracted"
+
+    # Unmentioned IEEE house defaults are backfilled with publisher_default provenance
+    assert draft["rules"]["layout"]["documentClass"] == "IEEEtran.cls"
+    assert draft["rules"]["layout"]["columns"] == "double"
+    assert draft["rules"]["citation"]["style"] == "IEEE"
+    assert draft["fields"]["layout.documentClass"]["source"] == "publisher_default"
+
+    #Journal-specific limits like maxPages are NEVER silently defaulted
+    assert "maxPages" not in draft["rules"].get("layout", {})
+
+    # Provenance builder preserves source='publisher_default' when unedited, and marks 'edited' when modified
+    submitted = dict(draft["rules"])
+    submitted["layout"] = dict(submitted["layout"], columns="single")
+    prov = build_ruleset_provenance(draft, submitted)
+    assert prov["layout.documentClass"]["source"] == "publisher_default"
+    assert prov["layout.documentClass"]["edited"] is False
+    assert prov["layout.columns"]["source"] == "edited"
+    assert prov["layout.columns"]["edited"] is True
+
+
+

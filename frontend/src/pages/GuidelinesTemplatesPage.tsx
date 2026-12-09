@@ -63,6 +63,54 @@ import {
   Journal
 } from '../types';
 
+const FIELD_LABELS: Record<string, string> = {
+  'general.maxWords': 'Word Count Max',
+  'general.minWords': 'Word Count Min',
+  'general.maxAbstractWords': 'Abstract Limit (words)',
+  'general.maxTitleChars': 'Max Title Length (chars)',
+  'general.keywords.min': 'Min Keywords',
+  'general.keywords.max': 'Max Keywords',
+  'general.keywordSeparator': 'Keyword Separator',
+  'general.requiredSections': 'Required Sections',
+  'general.requiredStatements': 'Required Declarations & Statements',
+  'layout.maxPages': 'Max Page Count',
+  'layout.columns': 'Column Layout',
+  'layout.lineSpacing': 'Line Spacing',
+  'layout.documentClass': 'LaTeX Document Class',
+  'layout.fontFamily': 'Font Family',
+  'layout.fontSizePt': 'Body Font Size (pt)',
+  'layout.fontSizeTitlePt': 'Title Font Size (pt)',
+  'layout.fontSizeFigureCaptionPt': 'Figure Caption Font Size (pt)',
+  'layout.fontSizeTableCaptionPt': 'Table Caption Font Size (pt)',
+  'layout.marginsCm.top': 'Top Margin (cm)',
+  'layout.marginsCm.bottom': 'Bottom Margin (cm)',
+  'layout.marginsCm.left': 'Left Margin (cm)',
+  'layout.marginsCm.right': 'Right Margin (cm)',
+  'citation.style': 'Referencing Style',
+  'citation.numbered': 'Numbered Citations',
+  'citation.maxReferences': 'Max Reference Count',
+  'figures.minDpi': 'Minimum Figure Resolution (DPI)',
+  'figures.maxFigures': 'Max Figure Count',
+  'figures.maxTables': 'Max Table Count',
+  'submission.reviewType': 'Peer Review Anonymity',
+  'submission.coverLetterRequired': 'Cover Letter Mandatory',
+  'submission.orcidRequired': 'ORCID iD Mandatory',
+  'submission.highlightsRequired': 'Highlights Mandatory',
+  'submission.highlightCount': 'Highlight Bullet Count',
+  'submission.highlightLengthChars': 'Highlight Max Length (chars)',
+  'additionalGuidelines': 'Additional Publishing Guidelines',
+};
+
+function pickInitialQuotePath(fieldsMap?: Record<string, GuidelineFieldProvenance> | null): string | null {
+  if (!fieldsMap) return null;
+  const entries = Object.entries(fieldsMap);
+  if (entries.length === 0) return null;
+  const needsReview = entries.find(([_, p]) => p?.confidence === 'low' && !p?.edited);
+  if (needsReview) return needsReview[0];
+  const withQuote = entries.find(([_, p]) => Boolean(p?.evidence));
+  return withQuote ? withQuote[0] : entries[0][0];
+}
+
 // Safe URL and Date parser helpers to prevent UI render crashes on malformed data
 function safeHostname(raw?: string | null): string {
   if (!raw) return 'Pasted text';
@@ -112,6 +160,7 @@ export const GuidelinesTemplatesPage: React.FC = () => {
   // Review & Edit State
   const [reviewRules, setReviewRules] = useState<Record<string, any>>({});
   const [reviewFields, setReviewFields] = useState<Record<string, GuidelineFieldProvenance>>({});
+  const [activeQuotePath, setActiveQuotePath] = useState<string | null>(null);
   const [reviewCategory, setReviewCategory] = useState<'documentStructure' | 'citations' | 'figuresAndTables' | 'submissionStyle'>('documentStructure');
   const [reviewedAllFlags, setReviewedAllFlags] = useState(false);
   const [ruleSetName, setRuleSetName] = useState('');
@@ -233,9 +282,10 @@ export const GuidelinesTemplatesPage: React.FC = () => {
           if (job.draft?.rules) {
             setReviewRules(JSON.parse(JSON.stringify(job.draft.rules)));
           }
-          if (job.draft?.fields) {
-            setReviewFields(JSON.parse(JSON.stringify(job.draft.fields)));
-          }
+          const nextFields = job.draft?.fields ? JSON.parse(JSON.stringify(job.draft.fields)) : {};
+          setReviewFields(nextFields);
+          setActiveQuotePath(pickInitialQuotePath(nextFields));
+          setReviewedAllFlags(false);
           const journalObj = journals.find(j => j.id === job.journalId);
           const defaultName = journalObj ? `${journalObj.title} Guidelines` : (job.sourceUrl ? safeHostname(job.sourceUrl) : 'Extracted Guidelines');
           setEditingRuleSetId(null);
@@ -323,9 +373,10 @@ export const GuidelinesTemplatesPage: React.FC = () => {
     if (extraction.draft?.rules) {
       setReviewRules(JSON.parse(JSON.stringify(extraction.draft.rules)));
     }
-    if (extraction.draft?.fields) {
-      setReviewFields(JSON.parse(JSON.stringify(extraction.draft.fields)));
-    }
+    const nextFields = extraction.draft?.fields ? JSON.parse(JSON.stringify(extraction.draft.fields)) : {};
+    setReviewFields(nextFields);
+    setActiveQuotePath(pickInitialQuotePath(nextFields));
+    setReviewedAllFlags(false);
     const journalObj = (catalogJournals.length > 0 ? catalogJournals : journals).find(j => j.id === extraction.journalId);
     const defaultName = journalObj ? `${journalObj.title} Rules` : 'Extracted Rules';
     setRuleSetName(defaultName);
@@ -346,7 +397,9 @@ export const GuidelinesTemplatesPage: React.FC = () => {
       setRuleSetName(ruleSet.name);
     }
     setReviewRules(JSON.parse(JSON.stringify(ruleSet.rules || { schemaVersion: 1 })));
-    setReviewFields({});
+    const savedProv = ruleSet.provenance ? JSON.parse(JSON.stringify(ruleSet.provenance)) : {};
+    setReviewFields(savedProv);
+    setActiveQuotePath(pickInitialQuotePath(savedProv));
     setReviewedAllFlags(false);
     setReviewCategory('documentStructure');
     setExtractionSubStep('review');
@@ -418,8 +471,10 @@ export const GuidelinesTemplatesPage: React.FC = () => {
       }
 
       const rulesCopy = JSON.parse(JSON.stringify(foundRuleSet.rules || { schemaVersion: 1 }));
+      const savedProv = foundRuleSet.provenance ? JSON.parse(JSON.stringify(foundRuleSet.provenance)) : {};
       setReviewRules(rulesCopy);
-      setReviewFields({});
+      setReviewFields(savedProv);
+      setActiveQuotePath(pickInitialQuotePath(savedProv));
       setReviewedAllFlags(false);
       setRuleSetName(foundRuleSet.name);
       setReviewCategory('documentStructure');
@@ -447,14 +502,19 @@ export const GuidelinesTemplatesPage: React.FC = () => {
     setReviewRules(updated);
 
     const path = `${category}.${field}`;
+    const prevEvidence = reviewFields[path]?.evidence;
     setReviewFields({
       ...reviewFields,
       [path]: {
         confidence: 'high',
-        evidence: 'User modified during manual review.',
+        source: 'edited',
+        evidence: prevEvidence && !prevEvidence.startsWith('Modified manually')
+          ? `Modified manually during review (original note: "${prevEvidence}")`
+          : (prevEvidence || 'Modified manually during review.'),
         edited: true
       }
     });
+    setActiveQuotePath(path);
   };
 
   const updateNestedRuleField = (category: string, subCategory: string, field: string, val: any) => {
@@ -475,14 +535,19 @@ export const GuidelinesTemplatesPage: React.FC = () => {
     setReviewRules(updated);
 
     const path = `${category}.${subCategory}.${field}`;
+    const prevEvidence = reviewFields[path]?.evidence;
     setReviewFields({
       ...reviewFields,
       [path]: {
         confidence: 'high',
-        evidence: 'User modified during manual review.',
+        source: 'edited',
+        evidence: prevEvidence && !prevEvidence.startsWith('Modified manually')
+          ? `Modified manually during review (original note: "${prevEvidence}")`
+          : (prevEvidence || 'Modified manually during review.'),
         edited: true
       }
     });
+    setActiveQuotePath(path);
   };
 
   const toggleRequiredStatement = (statement: string) => {
@@ -707,37 +772,63 @@ Funding, Conflict of Interest, and Data Availability.
     URL.revokeObjectURL(url);
   };
 
-  // Helper for confidence badge
+  // Helper for Option 1 source/verification badge (clickable to inspect source quote)
   const renderConfidenceBadge = (path: string) => {
     const prov = reviewFields[path];
-    if (prov?.edited) {
-      return (
-        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-teal-700 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded">
-          <Check className="w-3 h-3" /> Edited
-        </span>
-      );
-    }
     if (!prov) return null;
 
-    if (prov.confidence === 'high') {
+    const isSelected = activeQuotePath === path;
+    const ringCls = isSelected ? 'ring-2 ring-[#0F766E]/40' : '';
+
+    if (prov.edited) {
       return (
-        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded" title={prov.evidence || ''}>
-          <ShieldCheck className="w-3 h-3" /> High
-        </span>
-      );
-    } else if (prov.confidence === 'medium') {
-      return (
-        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded" title={prov.evidence || ''}>
-          <AlertTriangle className="w-3 h-3" /> Medium
-        </span>
-      );
-    } else {
-      return (
-        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded" title={prov.evidence || ''}>
-          <AlertTriangle className="w-3 h-3" /> Low
-        </span>
+        <button
+          type="button"
+          onClick={() => setActiveQuotePath(path)}
+          className={`inline-flex items-center gap-1 text-[10px] font-semibold text-teal-700 bg-teal-50 border border-teal-200 hover:bg-teal-100/70 px-1.5 py-0.5 rounded cursor-pointer transition ${ringCls}`}
+          title="Click to inspect modification details"
+        >
+          <Check className="w-3 h-3" /> Edited
+        </button>
       );
     }
+
+    if (prov.source === 'publisher_default') {
+      return (
+        <button
+          type="button"
+          onClick={() => setActiveQuotePath(path)}
+          className={`inline-flex items-center gap-1 text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100/70 px-1.5 py-0.5 rounded cursor-pointer transition ${ringCls}`}
+          title="Click to inspect publisher default rationale"
+        >
+          <FileText className="w-3 h-3" /> Publisher Default
+        </button>
+      );
+    }
+
+    if (prov.confidence === 'low') {
+      return (
+        <button
+          type="button"
+          onClick={() => setActiveQuotePath(path)}
+          className={`inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 hover:bg-amber-100/70 px-1.5 py-0.5 rounded cursor-pointer transition ${ringCls}`}
+          title="Click to inspect source quote"
+        >
+          <AlertTriangle className="w-3 h-3" /> Needs Review
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => setActiveQuotePath(path)}
+        className={`inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100/70 px-1.5 py-0.5 rounded cursor-pointer transition ${ringCls}`}
+        title="Click to inspect source quote"
+      >
+        <ShieldCheck className="w-3 h-3" /> Extracted
+      </button>
+    );
   };
 
   // Filtered rule sets list
@@ -852,7 +943,7 @@ Funding, Conflict of Interest, and Data Availability.
           {/* SUB-STEP 1: INPUT FORM */}
           {extractionSubStep === 'input' && (() => {
             const allAvailableJournals = catalogJournals.length > 0 ? catalogJournals : journals;
-            const publisherCategories = ['all', 'IEEE', 'Elsevier', 'Springer', 'ACM', 'Wiley', 'Oxford University Press'];
+            const publisherCategories = ['all', 'IEEE', 'Elsevier', 'Springer', 'ACM', 'Wiley'];
             const filteredCatalogJournals = allAvailableJournals.filter((j) => {
               if (catalogPublisherFilter === 'all') return true;
               return (j.publisher || '').toLowerCase().includes(catalogPublisherFilter.toLowerCase());
@@ -1404,15 +1495,15 @@ Funding, Conflict of Interest, and Data Availability.
                   </div>
                 )}
 
-                {/* Low Confidence Warning Guard */}
+                {/* Needs Review Warning Guard (kept checkbox) */}
                 {lowConfidenceItems.length > 0 && (
                   <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-2">
                     <div className="flex items-center gap-2 font-bold text-amber-800">
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                      Attention: {lowConfidenceItems.length} field(s) have low confidence
+                      Attention: {lowConfidenceItems.length} {lowConfidenceItems.length === 1 ? 'field' : 'fields'} marked Needs Review
                     </div>
                     <p className="text-amber-700 leading-relaxed">
-                      Please inspect the flagged fields below. Click their quote badges to view the source text snippet and edit if needed.
+                      Click any <strong>Needs Review</strong> badge below to inspect its source quote. Edit the value if needed, or check below to confirm as-is.
                     </p>
                     <label className="flex items-center gap-2 font-semibold text-slate-800 pt-1 cursor-pointer">
                       <input
@@ -1439,6 +1530,56 @@ Funding, Conflict of Interest, and Data Availability.
                     className="w-full px-3.5 h-[38px] rounded-xl border border-slate-200 text-xs sm:text-sm bg-white focus:border-[#0F766E] outline-none"
                   />
                 </div>
+
+                {/* Option 1: Source Legend Bar + Click-to-Inspect Source Quote Bar */}
+                {Object.keys(reviewFields).length > 0 && (() => {
+                  const activeProv = activeQuotePath ? reviewFields[activeQuotePath] : null;
+                  const activeLabel = activeQuotePath ? (FIELD_LABELS[activeQuotePath] || activeQuotePath) : null;
+                  const quoteHeadingSuffix = activeProv?.edited
+                    ? 'Modified by You'
+                    : activeProv?.source === 'publisher_default'
+                    ? 'Default Rationale'
+                    : 'Source Quote';
+                  const quoteBody = activeProv?.evidence
+                    ? (activeProv.edited || activeProv.source === 'publisher_default'
+                        ? activeProv.evidence
+                        : `“${activeProv.evidence}”`)
+                    : 'No source quote recorded for this field.';
+
+                  return (
+                    <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-semibold text-slate-500">Source Legend:</span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                          <ShieldCheck className="w-3 h-3" /> Extracted
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded">
+                          <AlertTriangle className="w-3 h-3" /> Needs Review
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
+                          <FileText className="w-3 h-3" /> Publisher Default
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-teal-700 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded">
+                          <Check className="w-3 h-3" /> Edited
+                        </span>
+                      </div>
+
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-slate-800">
+                            {activeLabel ? `${activeLabel} — ${quoteHeadingSuffix}` : 'Source Quote Inspector'}
+                          </span>
+                          <span className="text-slate-400 text-[11px]">
+                            (click any field badge below to inspect its quote)
+                          </span>
+                        </div>
+                        <p className="italic text-slate-600 leading-relaxed">
+                          {activeLabel ? quoteBody : 'Select any field badge below to view the supporting quote from the publisher guidelines.'}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Category Sub-Tabs */}
@@ -2027,6 +2168,81 @@ Funding, Conflict of Interest, and Data Availability.
                         })}
                       </div>
                     </div>
+
+                    {/* Additional Publishing Guidelines (extracted via new JSON field) */}
+                    {Array.isArray(reviewRules.additionalGuidelines) && reviewRules.additionalGuidelines.length > 0 && (
+                      <div className="pt-4 border-t border-slate-100 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <h4 className="text-xs font-bold text-slate-700">Additional Publishing Guidelines</h4>
+                            <p className="text-[11px] text-slate-500">
+                              Extra formatting rules, mandatory inclusions, and conditional requirements extracted from the guidelines.
+                            </p>
+                          </div>
+                          {renderConfidenceBadge('additionalGuidelines')}
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {reviewRules.additionalGuidelines.map((item: any, idx: number) => {
+                            const catLabel =
+                              item.category === 'formatting'
+                                ? 'Formatting'
+                                : item.category === 'required_inclusion'
+                                ? 'Required Inclusion'
+                                : item.category === 'conditional_inclusion'
+                                ? 'Conditional Inclusion'
+                                : 'Policy / Other';
+                            const catCls =
+                              item.category === 'formatting'
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : item.category === 'required_inclusion'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : item.category === 'conditional_inclusion'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-slate-100 text-slate-700 border-slate-200';
+                            return (
+                              <div key={idx} className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 space-y-1.5 text-xs">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${catCls}`}>
+                                      {catLabel}
+                                    </span>
+                                    {item.articleType && (
+                                      <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] text-slate-600 font-medium">
+                                        {item.articleType}
+                                      </span>
+                                    )}
+                                    <span className="font-bold text-slate-800">{item.title}</span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextList = reviewRules.additionalGuidelines.filter((_: any, i: number) => i !== idx);
+                                      const updated = { ...reviewRules };
+                                      if (nextList.length > 0) {
+                                        updated.additionalGuidelines = nextList;
+                                      } else {
+                                        delete updated.additionalGuidelines;
+                                      }
+                                      setReviewRules(updated);
+                                    }}
+                                    className="text-slate-400 hover:text-rose-600 transition shrink-0"
+                                    title="Remove this guideline"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                                <p className="text-slate-700 leading-relaxed">{item.requirement}</p>
+                                {item.condition && (
+                                  <p className="text-[11px] text-amber-800 font-medium">
+                                    Condition: {item.condition}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
